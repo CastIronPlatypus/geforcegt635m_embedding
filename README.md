@@ -1,1 +1,110 @@
-# geforcegt635m_embedding
+# qwen3emb
+
+Run **Qwen3-Embedding-0.6B** on a 2012 Fermi laptop GPU (GeForce GT 635M, compute
+capability 2.1) with a runtime written from scratch.
+
+Why from scratch: CUDA 9 dropped `sm_2x`, PyTorch needs `sm_50` or newer, and
+NVIDIA never shipped a Vulkan driver for Fermi. The only compute API left on this
+card is **OpenCL 1.1**, through Mesa `rusticl` on top of `nouveau`. No framework
+targets that, so this repo implements the model directly.
+
+## Target hardware
+
+| Part | Value |
+|---|---|
+| GPU | GF108M GeForce GT 635M, 96 cores, 2 GB DDR3, ~28.8 GB/s, OpenCL 1.1 |
+| CPU | i7-3632QM, 4C/8T, AVX + F16C, no AVX2/FMA |
+| Host | `darksloth`, Ubuntu 24.04, kernel 7.0 |
+
+## Status
+
+1. **Reference path (`qemb`, CPU)** — plain fp32 forward pass. Implemented and
+   verified against the same Q8_0 weights loaded into HuggingFace `transformers`:
+   embeddings match to 1e-6.
+2. **GPU path (`qemb-ocl`)** — the same graph as OpenCL 1.1 kernels. Everything
+   (token embedding, RMSNorm, RoPE, attention, SwiGLU, last-token pooling, L2
+   norm) runs as a kernel, so per call the host only uploads the token ids and
+   reads back 1024 floats. `QEMB_VERBOSE=1` prints stage timings and the
+   transfer count.
+
+   The GEMM is the whole performance story, and it is shaped by two measurements
+   on this part. First, a warp that reads 512 contiguous bytes per instruction
+   streams at ~16 GB/s, while the same bytes read at a stride of one row (or as
+   a 4-byte-per-lane gather) fall to 0.3–0.9 GB/s: coalescing decides everything.
+   Second, a lane can own a whole output row without any cross-lane reduction,
+   as long as the weights are stored so that the 32 rows of a tile are adjacent
+   for each weight block.
+
+   So Q8_0 matrices are repacked once at load into a tiled layout — for a row of
+   tile `t`, block `b`, lane `l`: the low and high 16 bytes of the block at
+   `((t*nblk+b)*32+l)*16` in separate `lo`/`hi` buffers, and the fp32 dequant
+   scale at `(t*nblk+b)*32+l`. Each `vload16` across a warp is then 512
+   contiguous bytes, each lane accumulates its own row in registers, and the
+   result is final: there is no partial-sum buffer and no second reduction pass.
+   Token batches keep one accumulator per token, so one sweep of the weights
+   serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides the
+   four-slot kernel with a slack token, because this driver's shader translator
+   rejects the three-accumulator shape outright). Blocking the loop with a
+   local-memory barrier measured worse than letting warps slide past each other,
+   and prefetching the next block cost 2x, so the multi-token kernels use the
+   minimum synchronisation that still shares the activation block.
+
+   Verified on the GT 635M (rusticl device `NVC1`): output matches the HF Q8
+   reference and the CPU path at 1, 2, 3, 4, 5 and 15 tokens — every kernel
+   path — agreeing to 1e-6 with last-digit rounding differences only.
+3. **Measure** — warm runs on `darksloth` with `RUSTICL_ENABLE=nouveau`:
+
+   | input | GPU forward | GPU per call | CPU reference |
+   |---|---|---|---|
+   | "hello world" (3 tokens) | 0.87 s | 1.82 s | 1.34 s |
+   | 16-token sentence | 2.13 s | 3.08 s | 6.01 s |
+
+   "Per call" adds the one-time weight repack (0.94 s, at load). The same
+   process can embed many texts, so that cost is paid once. Three repeated runs
+   varied by under 3%.
+
+   Breaking that down: 364 MiB of weights are swept per token chunk, and the GEMM
+   is ~90% of the forward time. Measured ceilings: ~16 GB/s for a pure stream, ~31 GMAC/s for
+   arithmetic from registers, but ~0.9 GB/s for any kernel that has to dot the
+   streamed weights — 96 resident warps cannot hide this part's memory latency
+   once each iteration both loads and computes. Since the model must touch
+   364 MiB per chunk, a 10x run (83 ms) would need ~4.6 GB/s of weight
+   throughput while doing the arithmetic, about 5x the best measured rate;
+   halving the weight bytes (4-bit) is the remaining lever.
+
+## Model facts
+
+28 blocks, hidden 1024, 16 q heads / 8 kv heads, head_dim 128 (so Q/K/V are 2048
+and 1024 wide while the residual stream is 1024), FFN 3072, vocab 151,669, RoPE
+theta 1e6, RMSNorm eps 1e-6, SwiGLU, per-head QK-norm. Pooling: last token, then
+L2 normalize. The tokenizer appends `<|endoftext|>` (id 151643), matching the HF
+post-processor, and adds no BOS.
+
+`qemb-ocl` requires a Q8_0 GGUF; `qemb` accepts any quantization the loader can
+dequantize.
+
+## Build
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/qemb ~/qwen3/Qwen3-Embedding-0.6B-Q8_0.gguf "hello world"
+
+# rusticl only advertises the Fermi card when its driver is enabled explicitly.
+RUSTICL_ENABLE=nouveau ./build/qemb-ocl ~/qwen3/Qwen3-Embedding-0.6B-Q8_0.gguf "hello world"
+```
+
+Dependencies for the GPU path on Ubuntu 24.04: `mesa-opencl-icd`, `libclc-20`,
+`ocl-icd-opencl-dev`, `opencl-headers` (plus `usermod -aG render jared` for
+access to `/dev/dri/renderD*`).
+
+## Device access note
+
+`rusticl` needs `/dev/dri/renderD*`, which belongs to the `render` group. The
+current workaround is a container with `--device /dev/dri`. The permanent fix is
+one root command: `usermod -aG render jared`.
+
+`rusticl` hard-codes `/usr/lib/clc` for its SPIR-V builtins, so `mesa-opencl-icd`
+and `libclc-20` must be installed and visible at that path. It also does not
+advertise nouveau devices by default: without `RUSTICL_ENABLE=nouveau` the
+platform reports zero devices.
