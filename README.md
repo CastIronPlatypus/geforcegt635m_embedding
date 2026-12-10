@@ -100,9 +100,9 @@ access to `/dev/dri/renderD*`).
 
 ## Device access note
 
-`rusticl` needs `/dev/dri/renderD*`, which belongs to the `render` group. The
-current workaround is a container with `--device /dev/dri`. The permanent fix is
-one root command: `usermod -aG render jared`.
+`rusticl` needs `/dev/dri/renderD*`, which belongs to the `render` group. `jared`
+is in that group on `darksloth`, so the plain system packages work and no
+container is needed.
 
 `rusticl` hard-codes `/usr/lib/clc` for its SPIR-V builtins, so `mesa-opencl-icd`
 and `libclc-20` must be installed and visible at that path. It also does not
