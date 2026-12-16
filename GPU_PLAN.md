@@ -10,15 +10,21 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose): 3 tokens 0.82 s; 16 tokens 3.34 s;
-  17 tokens 3.87 s. CPU: 1.30 s; 6.84 s; 7.28 s.
+- Best warm timings (non-verbose, chunk kernel integrated): 1 token 196.5 ms;
+  2 tokens 191.1 ms; 3 tokens 290.7 ms; 16 tokens 1195.3 ms; 17 tokens
+  1387.0 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline before
+  vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 2.8x faster).
+- Correctness: chunk kernel matches CPU at 1, 2, 3, 16 and 17 tokens within
+  1e-6 (fingerprints: -0.117137, 0.419835, 0.045632, 0.041174, 0.066217).
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul throughput at ~0.6 GB/s effective weight rate
-  (785 ms of the 821 ms 3-token call).
+  user. Main wall: matmul is still ~253 ms of the 291 ms 3-token call; its
+  shared activation loads cost ~2/3 of kernel time. Weight stream itself is
+  near bandwidth floor.
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) microbenchmark ladder + NIR dump done, see Experiment log;
-  (3) rewrite the Q8 GEMM with aligned `uint4`/`float4` vector loads, then
-  measure other ideas (bead qsx).
+  (2) row-blocked chunk kernel with low register pressure (R2T4, weight-scale
+  folding, LO/HI split) to halve shared activation reads; (3) t1 path chunk
+  conversion; (4) any further shared-load/occupancy tuning. See Experiment
+  log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -409,6 +415,39 @@ Do not start until the GPU plan is measured.
   to 785 ms. The old launch-gap estimate (0.45 s fixed per call) was wrong and
   is removed; real matmul throughput (~0.6 GB/s effective weight rate) is the
   whole wall.
+
+Ablation of the chunk kernel (`gemm_t4_chunk`) on the card:
+
+- `gemm_t4_chunk_nolds` (no shared staging/loads/barriers, weights still
+  loaded/converted, 4 tokens): big 61440x1024 31.62 -> 10.36 ms (6.83 GB/s,
+  24.3 GMAC/s); gu 4.30 -> 1.80 ms; qkv 3.34 -> 1.66 ms; down 2.91 -> 1.60 ms;
+  o 1.75 -> 1.00 ms. Pure stream is 7.97 ms on big, so the non-shared part is
+  already close to memory floor; shared activation path accounts for ~21 ms of
+  31.6 ms (about two thirds).
+- `gemm_t4_chunk_sv` (volatile scalar shared loads; NIR has 128x 32-bit
+  `load_shared` instead of 32x 128-bit): same speed (big 31.66 ms). Uniform
+  scalar shared loads do not broadcast faster on this driver/hardware path; the
+  shared cost is bytes/transactions, not vector width.
+- `gemm_t4_chunk_global` (float4 activation loads straight from global):
+  much worse (big 52.38 ms, gu 6.46 ms, down 3.14 ms).
+
+Integrated the chunk-ordered kernel into `src/ocl/qemb.cl` for
+`matmul_q8_t2` and `matmul_q8_t4` (scalar per-token accumulators, `uint4`
+weight loads + `as_char16`, `float4` local activation loads, 4-weight chunks,
+32-bit indices). t1 remains the earlier vector kernel. Verified on card vs CPU:
+1 token -0.117137; 2 tokens 0.419835 (CPU 0.419834, within 1e-6); 3 tokens
+0.045632 (CPU 0.045633); 16 tokens 0.041174 (CPU 0.041173); 17 tokens 0.066217
+(CPU 0.066216). Warm non-verbose timings (second call in process): 1 token
+196.5 ms; 2 tokens 191.1 ms; 3 tokens 290.7 / 290.4 / 290.7 ms (from 555 ms);
+16 tokens 1195.3 ms (from 2240 ms; 2.8x faster than the 3337 ms baseline);
+17 tokens 1387.0 ms. Verbose stage profile (3 tokens): matmul 253.1/253.7 ms,
+attention 18.6, qk_norm_rope 5.5/5.7, rmsnorm 4.0, swiglu 2.2, embed_q8 0.3,
+l2norm 0.2. (QEMB_VERBOSE adds per-stage drain overhead to the forward wall:
+stage sum ~285 ms matches the 291 ms non-verbose warm time, while verbose
+forward lines show extra sync gaps.)
+
+Next: test low-register row blocking (2 rows/lane) with weight-scale folding
+and separate LO/HI weight processing to halve shared activation reads.
 
 ## Sources
 

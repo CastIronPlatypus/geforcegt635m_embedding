@@ -38,17 +38,18 @@ targets that, so this repo implements the model directly.
    So Q8_0 matrices are repacked once at load into a tiled layout — for a row of
    tile `t`, block `b`, lane `l`: the low and high 16 bytes of the block at
    `((t*nblk+b)*32+l)*16` in separate `lo`/`hi` buffers, and the fp32 dequant
-   scale at `(t*nblk+b)*32+l`. Each `vload16` across a warp is then 512
-   contiguous bytes, each lane accumulates its own row in registers, and the
+   scale at `(t*nblk+b)*32+l`. Each lane loads its 32 weight bytes with one
+   `uint4` pair (`as_char16`), accumulates its own row in registers, and the
    result is final: there is no partial-sum buffer and no second reduction pass.
-   Token batches keep one accumulator per token, so one sweep of the weights
-   serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides the
-   four-slot kernel with a slack token, because this driver's shader translator
-   rejects the three-accumulator shape outright). The multi-token kernels stage
-   each 32-value activation block in a fixed local buffer with two barriers per
-   block. Alternating two local slots to drop a barrier measured 2x slower on
-   the card, so it was reverted. Prefetching the next weight block also
-   measured 2x slower and is not used.
+   Token batches keep one scalar accumulator per token, so one sweep of the
+   weights serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides
+   the four-slot kernel with a slack token, because this driver's shader
+   translator rejects the three-accumulator shape outright). The t2/t4
+   kernels walk one 4-weight chunk at a time and stage each 32-value activation
+   block in a fixed local buffer with two barriers per block. Alternating two
+   local slots to drop a barrier measured 2x slower on the card, so it was
+   reverted. Prefetching the next weight block also measured 2x slower and is
+   not used.
 
    Q, K and V weights are packed into one 4096-row matrix and run as one
    matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
@@ -68,27 +69,22 @@ targets that, so this repo implements the model directly.
 
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
-   | "hello world" (3 tokens) | 0.82 s | 1.30 s |
-   | 16-token input | 3.34 s | 6.84 s |
+   | "hello world" (3 tokens) | 0.29 s | 1.30 s |
+   | 16-token input | 1.20 s | 6.84 s |
 
-   Three warm runs: 3 tokens 818.7, 820.7, 823.9 ms; 16 tokens 3332.4,
-   3341.6 ms. 17 tokens: 3.87 s GPU, 7.28 s CPU. The first call in a process
-   also pays the one-time load: program build ~30 ms plus weight repack/upload
-   ~1.0 s. Two repeated runs differ by under 0.3%.
-
-   The earlier 0.87 s / 2.13 s table could not be reproduced. A pre-fusion
-   build measured 0.83 s (3 tokens) and 3.87 s (17 tokens); the fused build
-   measured 0.82 s and 3.87 s.
+   Three warm runs: 3 tokens 291.0, 290.4, 290.7 ms; 16 tokens 1195.3 ms;
+   17 tokens 1387.0 ms (1 token 196.5 ms, 2 tokens 191.1 ms). The first call
+   in a process also pays the one-time load: program build ~30 ms plus weight
+   repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
-   495 MB in the tiled layout. On the 3-token call, matmul kernels take 785 ms
-   and all other kernels ~31 ms of the 821 ms warm time; launch gaps are only
-   ~5 ms. Effective weight rate is ~0.6 GB/s. Measured ceilings: ~16 GB/s for a
-   pure stream, ~31 GMAC/s for arithmetic from registers, but ~0.9 GB/s for a
-   kernel that has to dot the streamed weights — 96 resident warps cannot hide
-   this part's memory latency once each iteration both loads and computes.
-   `GPU_PLAN.md` records the research, the stage profile, and the staged plan
-   for reaching 10x on the GPU alone.
+   495 MB in the tiled layout. On the 3-token call, matmul kernels take ~253 ms
+   and all other kernels ~32 ms of the 291 ms warm time; launch gaps are hidden
+   by async queueing (about 5 ms when forced to drain). Measured ceilings:
+   ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
+   ~78 GMAC/s for arithmetic, and the shared activation path is about two
+   thirds of current kernel time. `GPU_PLAN.md` records the research, the
+   stage profile, and the staged plan for reaching 10x on the GPU alone.
 
 ## Model facts
 

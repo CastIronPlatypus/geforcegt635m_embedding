@@ -24,26 +24,28 @@ inline float4 dot16x4(char16 q, float4 a, float4 b, float4 c, float4 d) {
         (float)q.s3 * a.w + (float)q.s7 * b.w + (float)q.sb * c.w + (float)q.sf * d.w);
 }
 
-// One 32-weight block of a row dotted against 32 activations.
-inline float4 dotblk_g(char16 q0, char16 q1, __global const float *xp) {
-    float4 p0 = vload4(0, xp), p1 = vload4(1, xp), p2 = vload4(2, xp), p3 = vload4(3, xp);
+// One 32-weight block of a row dotted against 32 activations. Pointers are
+// typed as float4 so the driver emits 128-bit loads; float* + vload4 gets
+// scalarized by rusticl/nvc0.
+inline float4 dotblk_g(char16 q0, char16 q1, __global const float4 *xp) {
+    float4 p0 = xp[0], p1 = xp[1], p2 = xp[2], p3 = xp[3];
     float4 r = dot16x4(q0, p0, p1, p2, p3);
-    p0 = vload4(4, xp); p1 = vload4(5, xp); p2 = vload4(6, xp); p3 = vload4(7, xp);
+    p0 = xp[4]; p1 = xp[5]; p2 = xp[6]; p3 = xp[7];
     return r + dot16x4(q1, p0, p1, p2, p3);
 }
 
-inline float4 dotblk_l(char16 q0, char16 q1, __local const float *xp) {
-    float4 p0 = vload4(0, xp), p1 = vload4(1, xp), p2 = vload4(2, xp), p3 = vload4(3, xp);
+inline float4 dotblk_l(char16 q0, char16 q1, __local const float4 *xp) {
+    float4 p0 = xp[0], p1 = xp[1], p2 = xp[2], p3 = xp[3];
     float4 r = dot16x4(q0, p0, p1, p2, p3);
-    p0 = vload4(4, xp); p1 = vload4(5, xp); p2 = vload4(6, xp); p3 = vload4(7, xp);
+    p0 = xp[4]; p1 = xp[5]; p2 = xp[6]; p3 = xp[7];
     return r + dot16x4(q1, p0, p1, p2, p3);
 }
 
 // Single token: activations are read straight from global memory (every lane of
 // the warp reads the same words, so they are a broadcast served from L1). No
 // local memory and no barriers keeps warps free to slide past each other.
-__kernel void matmul_q8_t1(__global const uchar *LO,
-                           __global const uchar *HI,
+__kernel void matmul_q8_t1(__global const uint4 *LO,
+                           __global const uint4 *HI,
                            __global const float *ST,
                            __global const float *x,
                            __global float *y,
@@ -54,73 +56,158 @@ __kernel void matmul_q8_t1(__global const uchar *LO,
                            int add_res) {
     const int gid = (int)get_global_id(0);
     if (gid >= rows) return;
-    const size_t wb = ((size_t)(gid >> 5) * nblk) * 512 + (size_t)(gid & 31) * 16;
+    const size_t wb = ((size_t)(gid >> 5) * nblk) * 32 + (size_t)(gid & 31);
     const size_t so = ((size_t)(gid >> 5) * nblk) * 32 + (size_t)(gid & 31);
-    const __global float *xp = x + (size_t)tok_off * x_stride;
+    const __global float4 *xp =
+        (__global const float4 *)(x + (size_t)tok_off * x_stride);
     float4 acc = (float4)0;
     for (int cb = 0; cb < nblk; ++cb) {
-        const size_t o = wb + (size_t)cb * 512;
-        const char16 q0 = as_char16(vload16(0, LO + o));
-        const char16 q1 = as_char16(vload16(0, HI + o));
-        acc += dotblk_g(q0, q1, xp + (cb << 5)) * ST[so + (size_t)cb * 32];
+        const size_t o = wb + (size_t)cb * 32;
+        const char16 q0 = as_char16(LO[o]);
+        const char16 q1 = as_char16(HI[o]);
+        acc += dotblk_g(q0, q1, xp + (size_t)cb * 8) * ST[so + (size_t)cb * 32];
     }
     const float s = acc.x + acc.y + acc.z + acc.w;
     const size_t yi = (size_t)tok_off * rows + gid;
     y[yi] = add_res ? y[yi] + s : s;
 }
 
-// Two or more tokens: the activation block is the same for every row in the
-// work-group, so it is staged in local memory once per block and shared.
-//
-// Accumulators are named registers, never an indexed array: a private array
-// with a runtime index is rejected by this driver's shader translator.
-#define ACC_1(SC) acc0 += dotblk_l(q0, q1, XL + 0 * 32) * (SC);
-#define ACC_2(SC) ACC_1(SC) acc1 += dotblk_l(q0, q1, XL + 1 * 32) * (SC);
-#define ACC_3(SC) ACC_2(SC) acc2 += dotblk_l(q0, q1, XL + 2 * 32) * (SC);
-#define ACC_4(SC) ACC_3(SC) acc3 += dotblk_l(q0, q1, XL + 3 * 32) * (SC);
+// Two or more tokens: the activation block is staged in local memory once per
+// block and shared by the work-group. The inner loop walks one 4-weight chunk
+// at a time so only four converted weights are live at once, and each token's
+// accumulator is a scalar; this keeps register pressure low enough for good
+// occupancy on the 2-SM Fermi part. Integer indices are 32-bit because every
+// matrix buffer is far below 2 GiB.
+#define FMA4T(ACC, W, P) do { \
+    ACC = fma((W).x, (P).x, ACC); ACC = fma((W).y, (P).y, ACC); \
+    ACC = fma((W).z, (P).z, ACC); ACC = fma((W).w, (P).w, ACC); \
+} while (0)
 
-#define STG(TOK) XL[(TOK) * 32 + lid] = \
-    x[(size_t)(tok_off + (TOK)) * x_stride + (size_t)(cb << 5) + lid];
+#define CHUNK4(QA, QB, QC, QD, C) do { \
+    const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)); \
+    float4 p; \
+    p = XL[(C)];      FMA4T(s0, w, p); \
+    p = XL[8 + (C)];  FMA4T(s1, w, p); \
+    p = XL[16 + (C)]; FMA4T(s2, w, p); \
+    p = XL[24 + (C)]; FMA4T(s3, w, p); \
+} while (0)
 
-#define WR(TOK, ACC) y[(size_t)(tok_off + (TOK)) * rows + row] = \
-    add_res ? y[(size_t)(tok_off + (TOK)) * rows + row] + (ACC).x + (ACC).y + (ACC).z + (ACC).w \
-            : (ACC).x + (ACC).y + (ACC).z + (ACC).w;
+#define CHUNK2(QA, QB, QC, QD, C) do { \
+    const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)); \
+    float4 p; \
+    p = XL[(C)];     FMA4T(s0, w, p); \
+    p = XL[8 + (C)]; FMA4T(s1, w, p); \
+} while (0)
 
-#define DEF_MULTI(NAME, NT, ACCSTMT, STGSTMT, WSTMT)                                     \
-__kernel void NAME(__global const uchar *LO,                                             \
-                   __global const uchar *HI,                                             \
-                   __global const float *ST,                                             \
-                   __global const float *x,                                              \
-                   __global float *y,                                                    \
-                   int rows,                                                             \
-                   int nblk,                                                             \
-                   int tok_off,                                                          \
-                   int x_stride,                                                         \
-                   int add_res) {                                                        \
-    const int lid = (int)get_local_id(0);                                                \
-    const int gid = (int)get_global_id(0);                                               \
-    const int row = gid < rows ? gid : rows - 1;                                         \
-    const int lane = row & 31;                                                           \
-    __local float XL[NT * 32];                                                           \
-    const size_t wb = ((size_t)(row >> 5) * nblk) * 512 + (size_t)lane * 16;             \
-    const size_t so = ((size_t)(row >> 5) * nblk) * 32 + (size_t)lane;                   \
-    float4 acc0 = (float4)0, acc1 = (float4)0, acc2 = (float4)0, acc3 = (float4)0;        \
-    for (int cb = 0; cb < nblk; ++cb) {                                                  \
-        if (lid < 32) { STGSTMT }                                                        \
-        barrier(CLK_LOCAL_MEM_FENCE);                                                    \
-        const size_t o = wb + (size_t)cb * 512;                                          \
-        const char16 q0 = as_char16(vload16(0, LO + o));                                 \
-        const char16 q1 = as_char16(vload16(0, HI + o));                                 \
-        const float sc = ST[so + (size_t)cb * 32];                                       \
-        ACCSTMT                                                                          \
-        barrier(CLK_LOCAL_MEM_FENCE);                                                    \
-    }                                                                                    \
-    if (gid < rows) { WSTMT }                                                            \
+__kernel void matmul_q8_t2(__global const uint4 *LO,
+                           __global const uint4 *HI,
+                           __global const float *ST,
+                           __global const float *x,
+                           __global float *y,
+                           int rows,
+                           int nblk,
+                           int tok_off,
+                           int x_stride,
+                           int add_res) {
+    const int lid = (int)get_local_id(0);
+    const int gid = (int)get_global_id(0);
+    const int row = gid < rows ? gid : rows - 1;
+    const int lane = row & 31;
+    __local float4 XL[16];
+    __local float *XLS = (__local float *)XL;
+    const int wb = (row >> 5) * nblk * 32 + lane;
+    const int so = wb;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int cb = 0; cb < nblk; ++cb) {
+        if (lid < 32) {
+            const size_t xb = (size_t)tok_off * x_stride + (size_t)(cb << 5) + lid;
+            XLS[lid] = x[xb];
+            XLS[32 + lid] = x[xb + x_stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int o = wb + cb * 32;
+        const char16 q0 = as_char16(LO[o]);
+        const char16 q1 = as_char16(HI[o]);
+        const float sc = ST[so + cb * 32];
+        float s0 = 0.0f, s1 = 0.0f;
+        CHUNK2(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+        CHUNK2(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+        CHUNK2(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+        CHUNK2(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        CHUNK2(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+        CHUNK2(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+        CHUNK2(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+        CHUNK2(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        acc0 = fma(s0, sc, acc0);
+        acc1 = fma(s1, sc, acc1);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (gid < rows) {
+        const size_t y0 = (size_t)tok_off * rows + gid;
+        const size_t y1 = y0 + rows;
+        y[y0] = add_res ? y[y0] + acc0 : acc0;
+        y[y1] = add_res ? y[y1] + acc1 : acc1;
+    }
 }
 
-DEF_MULTI(matmul_q8_t2, 2, ACC_2(sc), STG(0) STG(1), WR(0, acc0) WR(1, acc1))
-DEF_MULTI(matmul_q8_t4, 4, ACC_4(sc), STG(0) STG(1) STG(2) STG(3),
-          WR(0, acc0) WR(1, acc1) WR(2, acc2) WR(3, acc3))
+__kernel void matmul_q8_t4(__global const uint4 *LO,
+                           __global const uint4 *HI,
+                           __global const float *ST,
+                           __global const float *x,
+                           __global float *y,
+                           int rows,
+                           int nblk,
+                           int tok_off,
+                           int x_stride,
+                           int add_res) {
+    const int lid = (int)get_local_id(0);
+    const int gid = (int)get_global_id(0);
+    const int row = gid < rows ? gid : rows - 1;
+    const int lane = row & 31;
+    __local float4 XL[32];
+    __local float *XLS = (__local float *)XL;
+    const int wb = (row >> 5) * nblk * 32 + lane;
+    const int so = wb;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int cb = 0; cb < nblk; ++cb) {
+        if (lid < 32) {
+            const size_t xb = (size_t)tok_off * x_stride + (size_t)(cb << 5) + lid;
+            XLS[lid] = x[xb];
+            XLS[32 + lid] = x[xb + x_stride];
+            XLS[64 + lid] = x[xb + 2 * x_stride];
+            XLS[96 + lid] = x[xb + 3 * x_stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int o = wb + cb * 32;
+        const char16 q0 = as_char16(LO[o]);
+        const char16 q1 = as_char16(HI[o]);
+        const float sc = ST[so + cb * 32];
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        CHUNK4(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+        CHUNK4(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+        CHUNK4(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+        CHUNK4(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        CHUNK4(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+        CHUNK4(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+        CHUNK4(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+        CHUNK4(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        acc0 = fma(s0, sc, acc0);
+        acc1 = fma(s1, sc, acc1);
+        acc2 = fma(s2, sc, acc2);
+        acc3 = fma(s3, sc, acc3);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (gid < rows) {
+        const size_t y0 = (size_t)tok_off * rows + gid;
+        const size_t y1 = y0 + rows;
+        const size_t y2 = y1 + rows;
+        const size_t y3 = y2 + rows;
+        y[y0] = add_res ? y[y0] + acc0 : acc0;
+        y[y1] = add_res ? y[y1] + acc1 : acc1;
+        y[y2] = add_res ? y[y2] + acc2 : acc2;
+        y[y3] = add_res ? y[y3] + acc3 : acc3;
+    }
+}
 
 // There is no three-token kernel: this driver's shader translator rejects that
 // shape outright, whatever it contains. A three-token remainder runs on the
