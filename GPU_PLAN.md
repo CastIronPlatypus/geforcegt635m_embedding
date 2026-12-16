@@ -4,6 +4,24 @@ This document records the measured state, the research findings, the proposed
 changes, and the order to try them. The target is a 10x faster GPU forward pass
 on the Fermi card, with no CPU compute engine.
 
+## Host access
+
+- LAN address of the laptop (hostname `darksloth`): **`10.0.0.189`**, user
+  **`jared`**. Router DNS at `10.0.0.1` resolves the name
+  (`dig @10.0.0.1 darksloth +short`); `10.0.0.181` (`darksloth-7`) shares the
+  same SSH host key. The Mac is `10.0.0.171`.
+- Tailscale address `100.68.46.55` works only when Tailscale is up on the
+  laptop; use the LAN address when it is not.
+- SSH key: Mac `~/.ssh/id_ed25519`. If the key is rejected, install it once
+  with the password:
+  `cat ~/.ssh/id_ed25519.pub | ssh jared@10.0.0.189 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'`.
+- Source copy: `~/qemb-src` on the laptop. Model:
+  `~/qwen3/Qwen3-Embedding-0.6B-Q8_0.gguf`. Sync from the Mac with
+  `rsync -az src CMakeLists.txt jared@10.0.0.189:~/qemb-src/`, build with
+  `ssh jared@10.0.0.189 'cd ~/qemb-src && cmake --build build -j'`, and run
+  with `RUSTICL_ENABLE=nouveau ./build/qemb-ocl <model> "text"`.
+- Clock state: `/sys/kernel/debug/dri/0/pstate` (may need root).
+
 ## Baseline
 
 Warm runs on `darksloth` with `RUSTICL_ENABLE=nouveau`, before this pass:
@@ -251,9 +269,8 @@ Do not start until the GPU plan is measured.
   the combined buffers, and double-buffered local activation slots in the
   multi-token kernels (one barrier per block). Local compile check passes.
   `ubs` on the changed C++ file reports only the two known `= delete` false
-  positives (exit 1); `ubs` does not scan `.cl` files. GPU run and accuracy
-  check are pending: the laptop answers on the LAN at 10.0.0.189, but the
-  Mac's SSH key is rejected there.
+  positives (exit 1); `ubs` does not scan `.cl` files. SSH key access to
+  `jared@10.0.0.189` is set up; GPU run and accuracy check are still pending.
 
 ## Sources
 

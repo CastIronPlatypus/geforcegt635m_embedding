@@ -106,6 +106,30 @@ access to `/dev/dri/renderD*`).
 
 ## Device access note
 
+### Finding and logging in to the laptop
+
+- On the local network the laptop is **`10.0.0.189`**, user **`jared`**. The
+  router DNS at `10.0.0.1` resolves `darksloth` to this address:
+  `dig @10.0.0.1 darksloth +short`. Reverse lookup of `10.0.0.181` returns
+  `darksloth-7` and the same SSH host key, so both addresses are the same
+  host. The Mac running this repo is `10.0.0.171`.
+- The Tailscale name `darksloth` (IP `100.68.46.55`) works only while Tailscale
+  is up on the laptop. When Tailscale is down, use the LAN address above.
+- SSH uses the Mac key `~/.ssh/id_ed25519`. If the laptop rejects the key,
+  install it once with the laptop password:
+  ```sh
+  cat ~/.ssh/id_ed25519.pub | ssh jared@10.0.0.189 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+  ```
+- Remote copy of this repo: `~/qemb-src` on the laptop. Model file:
+  `~/qwen3/Qwen3-Embedding-0.6B-Q8_0.gguf`. Sync and build from the Mac with:
+  ```sh
+  rsync -az src CMakeLists.txt jared@10.0.0.189:~/qemb-src/
+  ssh jared@10.0.0.189 'cd ~/qemb-src && cmake --build build -j'
+  ```
+- Clock state (performance state, `pstate`) is in
+  `/sys/kernel/debug/dri/0/pstate`; reading it may need root. Rusticl requires
+  `RUSTICL_ENABLE=nouveau` on every remote run.
+
 `rusticl` needs `/dev/dri/renderD*`, which belongs to the `render` group. `jared`
 is in that group on `darksloth`, so the plain system packages work and no
 container is needed.
