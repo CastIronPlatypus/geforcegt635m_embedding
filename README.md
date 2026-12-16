@@ -44,10 +44,16 @@ targets that, so this repo implements the model directly.
    Token batches keep one accumulator per token, so one sweep of the weights
    serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides the
    four-slot kernel with a slack token, because this driver's shader translator
-   rejects the three-accumulator shape outright). Blocking the loop with a
-   local-memory barrier measured worse than letting warps slide past each other,
-   and prefetching the next block cost 2x, so the multi-token kernels use the
-   minimum synchronisation that still shares the activation block.
+   rejects the three-accumulator shape outright). The multi-token kernels
+   alternate two local activation slots so one barrier per weight block is
+   enough; prefetching the next weight block measured 2x slower and is not used.
+
+   To cut launch overhead, Q, K and V weights are packed into one 4096-row
+   matrix and run as one matmul; gate and up are packed into one 6144-row matrix
+   and SwiGLU writes its result in place to the gate half; the residual add is
+   folded into the O and down projection epilogues; QK RMSNorm and RoPE run in
+   one kernel; activation buffers are cached across calls. Each layer now runs
+   9 kernels instead of 15.
 
    Verified on the GT 635M (rusticl device `NVC1`): output matches the HF Q8
    reference and the CPU path at 1, 2, 3, 4, 5 and 15 tokens — every kernel
@@ -63,14 +69,14 @@ targets that, so this repo implements the model directly.
    process can embed many texts, so that cost is paid once. Three repeated runs
    varied by under 3%.
 
-   Breaking that down: 364 MiB of weights are swept per token chunk, and the GEMM
-   is ~90% of the forward time. Measured ceilings: ~16 GB/s for a pure stream, ~31 GMAC/s for
-   arithmetic from registers, but ~0.9 GB/s for any kernel that has to dot the
-   streamed weights — 96 resident warps cannot hide this part's memory latency
-   once each iteration both loads and computes. Since the model must touch
-   364 MiB per chunk, a 10x run (83 ms) would need ~4.6 GB/s of weight
-   throughput while doing the arithmetic, about 5x the best measured rate;
-   halving the weight bytes (4-bit) is the remaining lever.
+   Breaking that down: 440M layer weights are swept per token chunk, which is
+   495 MB in the tiled layout. Measured ceilings: ~16 GB/s for a pure stream,
+   ~31 GMAC/s for arithmetic from registers, but ~0.9 GB/s for any kernel that
+   has to dot the streamed weights — 96 resident warps cannot hide this part's
+   memory latency once each iteration both loads and computes. `GPU_PLAN.md`
+   records the research, the launch-overhead analysis, and the staged plan for
+   reaching 10x on the GPU alone. The table above predates the launch-fusion
+   pass.
 
 ## Model facts
 

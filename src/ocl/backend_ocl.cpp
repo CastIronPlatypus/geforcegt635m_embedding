@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "model.h"
@@ -130,7 +131,7 @@ struct QMat {
 };
 
 struct Layer {
-    QMat q, k, v, o, gate, up, down;
+    QMat qkv, o, gu, down;
     cl_mem attn_norm = nullptr;
     cl_mem q_norm = nullptr;
     cl_mem k_norm = nullptr;
@@ -152,19 +153,22 @@ struct Engine {
     cl_kernel k_hnr = nullptr;
     cl_kernel k_attn = nullptr;
     cl_kernel k_swiglu = nullptr;
-    cl_kernel k_add = nullptr;
     cl_kernel k_l2 = nullptr;
 
     QMat tok;
     cl_mem out_norm = nullptr;
     std::vector<Layer> layers;
     Config cfg;
+    // Activation buffers are kept across embed() calls and only reallocated
+    // when a longer input needs more rows.
+    Buffer act_x, act_h, act_qkv, act_attn, act_gu, act_last, tok_ids;
+    int act_rows = 0;
     long transfers = 0;  // host <-> device copies during forward passes
     std::map<std::string, double> prof;  // per-kernel device ms, verbose only
 
     ~Engine() {
         cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4,
-                          k_hnr, k_attn, k_swiglu, k_add, k_l2};
+                          k_hnr, k_attn, k_swiglu, k_l2};
         for (cl_kernel k : ks) {
             if (k) clReleaseKernel(k);
         }
@@ -184,12 +188,9 @@ struct Engine {
         rel_mat(tok);
         rel(out_norm);
         for (Layer &L : layers) {
-            rel_mat(L.q);
-            rel_mat(L.k);
-            rel_mat(L.v);
+            rel_mat(L.qkv);
             rel_mat(L.o);
-            rel_mat(L.gate);
-            rel_mat(L.up);
+            rel_mat(L.gu);
             rel_mat(L.down);
             rel(L.attn_norm);
             rel(L.q_norm);
@@ -219,10 +220,9 @@ struct Engine {
         k_t1 = make_kernel("matmul_q8_t1");
         k_t2 = make_kernel("matmul_q8_t2");
         k_t4 = make_kernel("matmul_q8_t4");
-        k_hnr = make_kernel("head_norm_rope");
+        k_hnr = make_kernel("qk_norm_rope");
         k_attn = make_kernel("attention");
         k_swiglu = make_kernel("swiglu");
-        k_add = make_kernel("add_inplace");
         k_l2 = make_kernel("l2norm");
         if (verbose()) std::fprintf(stderr, "ocl: program build %.0f ms\n", now_ms() - t0);
 
@@ -357,6 +357,86 @@ struct Engine {
         check(err, ("clCreateBuffer " + name + " scales").c_str());
     }
 
+    // Repack several Q8_0 matrices into one tiled matrix whose rows are
+    // concatenated in order. Each part must have a row count divisible by 32
+    // so the 32-row tiles line up with the part boundaries.
+    void upload_q8_parts(const gguf::File &f,
+                         const std::vector<std::pair<std::string, int>> &parts,
+                         QMat &out) {
+        struct Part {
+            const uint8_t *raw;
+            int rows;
+            int row_base;
+        };
+        std::vector<Part> ps;
+        int cols = 0;
+        int total_rows = 0;
+        std::string label;
+        for (const auto &np : parts) {
+            const gguf::TensorInfo *t = f.tensor(np.first);
+            if (!t) throw std::runtime_error("missing tensor: " + np.first);
+            if (t->type != gguf::DType::Q8_0) {
+                throw std::runtime_error(np.first + " is not Q8_0 (this backend needs a Q8_0 GGUF)");
+            }
+            if (t->n_dims() != 2) throw std::runtime_error(np.first + " is not a matrix");
+            const int c = static_cast<int>(t->ne[0]);
+            const int r = static_cast<int>(t->ne[1]);
+            if (r != np.second) throw std::runtime_error(np.first + " has unexpected rows");
+            if (c % 32 != 0) throw std::runtime_error(np.first + " cols not a multiple of 32");
+            if (r % 32 != 0) throw std::runtime_error(np.first + " rows not a multiple of 32");
+            if (cols == 0) cols = c;
+            else if (cols != c) throw std::runtime_error(np.first + " cols differ from earlier parts");
+            const uint64_t expect = static_cast<uint64_t>(r) * (c / 32) * 34;
+            if (t->nbytes != expect) throw std::runtime_error(np.first + " has unexpected Q8_0 size");
+            if (!label.empty()) label += "+";
+            label += np.first;
+            ps.push_back({f.raw(*t), r, total_rows});
+            total_rows += r;
+        }
+        out.cols = cols;
+        out.rows = total_rows;
+        out.nblk = cols / 32;
+        out.ntile = total_rows / 32;
+        const size_t tile_elems = static_cast<size_t>(out.ntile) * out.nblk * 512;
+        std::vector<uint8_t> lo(tile_elems, 0), hi(tile_elems, 0);
+        std::vector<float> st(static_cast<size_t>(out.ntile) * out.nblk * 32, 0.0f);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int nthreads = static_cast<int>(std::min<unsigned>(hw ? hw : 1u, 8u));
+        auto repack_rows = [&](int first) {
+            size_t pi = 0;
+            for (int r = first; r < total_rows; r += nthreads) {
+                while (pi + 1 < ps.size() && r >= ps[pi].row_base + ps[pi].rows) ++pi;
+                const Part &p = ps[pi];
+                const uint8_t *src = p.raw + static_cast<size_t>(r - p.row_base) * out.nblk * 34;
+                const size_t tile = static_cast<size_t>(r / 32);
+                const size_t lane = static_cast<size_t>(r % 32);
+                for (int b = 0; b < out.nblk; ++b) {
+                    const size_t o = ((tile * out.nblk + b) * 32 + lane) * 16;
+                    std::memcpy(&lo[o], src + b * 34 + 2, 16);
+                    std::memcpy(&hi[o], src + b * 34 + 18, 16);
+                    st[((tile * out.nblk + b) * 32) + lane] =
+                        f16_to_f32(static_cast<uint16_t>(src[b * 34]) |
+                                   (static_cast<uint16_t>(src[b * 34 + 1]) << 8));
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < nthreads; ++t) pool.emplace_back(repack_rows, t);
+        repack_rows(0);
+        for (std::thread &th : pool) th.join();
+
+        cl_int err = CL_SUCCESS;
+        out.lo = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, lo.size(),
+                                lo.data(), &err);
+        check(err, ("clCreateBuffer " + label + " lo").c_str());
+        out.hi = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hi.size(),
+                                hi.data(), &err);
+        check(err, ("clCreateBuffer " + label + " hi").c_str());
+        out.st = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                st.size() * sizeof(float), st.data(), &err);
+        check(err, ("clCreateBuffer " + label + " scales").c_str());
+    }
+
     cl_mem upload_f32(const gguf::File &f, const std::string &name) {
         const gguf::TensorInfo *t = f.tensor(name);
         if (!t) throw std::runtime_error("missing tensor: " + name);
@@ -385,24 +465,25 @@ struct Engine {
         for (int i = 0; i < cfg.n_layers; ++i) {
             Layer &L = layers[static_cast<size_t>(i)];
             const std::string p = "blk." + std::to_string(i) + ".";
-            upload_q8(f, p + "attn_q.weight", L.q);
-            upload_q8(f, p + "attn_k.weight", L.k);
-            upload_q8(f, p + "attn_v.weight", L.v);
+            upload_q8_parts(f,
+                            {{p + "attn_q.weight", cfg.q_dim()},
+                             {p + "attn_k.weight", cfg.kv_dim()},
+                             {p + "attn_v.weight", cfg.kv_dim()}},
+                            L.qkv);
             upload_q8(f, p + "attn_output.weight", L.o);
-            upload_q8(f, p + "ffn_gate.weight", L.gate);
-            upload_q8(f, p + "ffn_up.weight", L.up);
+            upload_q8_parts(f,
+                            {{p + "ffn_gate.weight", cfg.n_ff},
+                             {p + "ffn_up.weight", cfg.n_ff}},
+                            L.gu);
             upload_q8(f, p + "ffn_down.weight", L.down);
             L.attn_norm = upload_f32(f, p + "attn_norm.weight");
             L.q_norm = upload_f32(f, p + "attn_q_norm.weight");
             L.k_norm = upload_f32(f, p + "attn_k_norm.weight");
             L.ffn_norm = upload_f32(f, p + "ffn_norm.weight");
 
-            if (L.q.rows != cfg.q_dim() || L.q.cols != cfg.n_embd ||
-                L.k.rows != cfg.kv_dim() || L.k.cols != cfg.n_embd ||
-                L.v.rows != cfg.kv_dim() || L.v.cols != cfg.n_embd ||
+            if (L.qkv.rows != cfg.q_dim() + 2 * cfg.kv_dim() || L.qkv.cols != cfg.n_embd ||
                 L.o.rows != cfg.n_embd || L.o.cols != cfg.q_dim() ||
-                L.gate.rows != cfg.n_ff || L.gate.cols != cfg.n_embd ||
-                L.up.rows != cfg.n_ff || L.up.cols != cfg.n_embd ||
+                L.gu.rows != 2 * cfg.n_ff || L.gu.cols != cfg.n_embd ||
                 L.down.rows != cfg.n_embd || L.down.cols != cfg.n_ff) {
                 throw std::runtime_error("weight shape mismatch in " + p);
             }
@@ -435,12 +516,35 @@ struct Engine {
         run(k, g, local, name);
     }
 
+    // Grow-only allocation of the activation buffers used by embed().
+    void ensure_act(int nrows) {
+        if (act_rows >= nrows) return;
+        const Config &c = cfg;
+        const int E = c.n_embd, QD = c.q_dim(), KD = c.kv_dim(), FF = c.n_ff;
+        auto make = [&](size_t floats) {
+            cl_int err = CL_SUCCESS;
+            cl_mem m = clCreateBuffer(ctx, CL_MEM_READ_WRITE, floats * sizeof(float), nullptr, &err);
+            check(err, "clCreateBuffer activation");
+            Buffer b;
+            b.m = m;
+            return b;
+        };
+        act_x = make(static_cast<size_t>(nrows) * E);
+        act_h = make(static_cast<size_t>(nrows) * E);
+        act_qkv = make(static_cast<size_t>(nrows) * (QD + 2 * KD));
+        act_attn = make(static_cast<size_t>(nrows) * QD);
+        act_gu = make(static_cast<size_t>(nrows) * (2 * FF));
+        act_last = make(static_cast<size_t>(E));
+        act_rows = nrows;
+    }
+
     void embed(const std::vector<int32_t> &tokens, std::vector<float> &out) {
         const double t_start = now_ms();
         const int n = static_cast<int>(tokens.size());
         const Config &c = cfg;
         const int E = c.n_embd, H = c.n_head, HK = c.n_head_kv, D = c.head_dim;
         const int QD = c.q_dim(), KD = c.kv_dim(), FF = c.n_ff;
+        const int qkv_dim = QD + 2 * KD;
         const int local = 128;
 
         if (n <= 0) {
@@ -449,163 +553,150 @@ struct Engine {
         }
         if (n > c.max_seq) throw std::runtime_error("input exceeds max_seq");
 
-        auto make = [&](size_t floats) {
-            cl_int err = CL_SUCCESS;
-            cl_mem m = clCreateBuffer(ctx, CL_MEM_READ_WRITE, floats * sizeof(float), nullptr, &err);
-            check(err, "clCreateBuffer activation");
-            return m;
-        };
-
         // One spare row so a 3-token tail can run on the four-slot GEMM.
-        const int nrows = n + 1;
-        Buffer x, h, q, k, v, attn, proj, gate, up, down, last;
-        x.m = make(static_cast<size_t>(nrows) * E);
-        h.m = make(static_cast<size_t>(nrows) * E);
-        q.m = make(static_cast<size_t>(nrows) * QD);
-        k.m = make(static_cast<size_t>(nrows) * KD);
-        v.m = make(static_cast<size_t>(nrows) * KD);
-        attn.m = make(static_cast<size_t>(nrows) * QD);
-        proj.m = make(static_cast<size_t>(nrows) * E);
-        gate.m = make(static_cast<size_t>(nrows) * FF);
-        up.m = make(static_cast<size_t>(nrows) * FF);
-        down.m = make(static_cast<size_t>(nrows) * E);
-        last.m = make(static_cast<size_t>(E));
+        ensure_act(n + 1);
 
-        Buffer token_buf;
-        {
+        if (!tok_ids.m) {
             cl_int err = CL_SUCCESS;
-            token_buf.m = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                         tokens.size() * sizeof(int32_t),
-                                         const_cast<int32_t *>(tokens.data()), &err);
+            tok_ids.m = clCreateBuffer(ctx, CL_MEM_READ_WRITE,
+                                       static_cast<size_t>(c.max_seq) * sizeof(int32_t),
+                                       nullptr, &err);
             check(err, "clCreateBuffer tokens");
-            ++transfers;
         }
+        check(clEnqueueWriteBuffer(queue, tok_ids.m, CL_FALSE, 0,
+                                   tokens.size() * sizeof(int32_t), tokens.data(), 0, nullptr,
+                                   nullptr),
+              "clEnqueueWriteBuffer tokens");
+        ++transfers;
+
+        cl_mem x = act_x.m, h = act_h.m, qkv = act_qkv.m;
+        cl_mem attn = act_attn.m, gu = act_gu.m, last = act_last.m;
 
         // Token embedding for every position.
         check(clSetKernelArg(k_embed, 0, sizeof(cl_mem), &tok.lo), "arg embed LO");
         check(clSetKernelArg(k_embed, 1, sizeof(cl_mem), &tok.hi), "arg embed HI");
         check(clSetKernelArg(k_embed, 2, sizeof(cl_mem), &tok.st), "arg embed ST");
-        check(clSetKernelArg(k_embed, 3, sizeof(cl_mem), &token_buf.m), "arg embed tokens");
-        check(clSetKernelArg(k_embed, 4, sizeof(cl_mem), &x.m), "arg embed out");
+        check(clSetKernelArg(k_embed, 3, sizeof(cl_mem), &tok_ids.m), "arg embed tokens");
+        check(clSetKernelArg(k_embed, 4, sizeof(cl_mem), &x), "arg embed out");
         check(clSetKernelArg(k_embed, 5, sizeof(int), &E), "arg embed cols");
         run(k_embed, static_cast<size_t>(n) * kEmbedLocal, kEmbedLocal, "embed_q8");
 
+        // One lane per output row: the sweep of the weights yields the
+        // finished row directly, so there is no partial buffer to reduce.
+        // `add_res` folds the residual add into the output write.
+        auto matmul_tokens = [&](QMat &w, cl_mem src, cl_mem dst, int x_stride, int add_res) {
+            for (int t0 = 0; t0 < n; t0 += kTokChunk) {
+                const int nt = std::min(kTokChunk, n - t0);
+                // Three tokens ride the four-slot kernel with a slack token;
+                // the activation buffers are allocated with one spare row.
+                cl_kernel k = nt == 1 ? k_t1 : (nt == 2 ? k_t2 : k_t4);
+                check(clSetKernelArg(k, 0, sizeof(cl_mem), &w.lo), "arg mm LO");
+                check(clSetKernelArg(k, 1, sizeof(cl_mem), &w.hi), "arg mm HI");
+                check(clSetKernelArg(k, 2, sizeof(cl_mem), &w.st), "arg mm ST");
+                check(clSetKernelArg(k, 3, sizeof(cl_mem), &src), "arg mm x");
+                check(clSetKernelArg(k, 4, sizeof(cl_mem), &dst), "arg mm y");
+                check(clSetKernelArg(k, 5, sizeof(int), &w.rows), "arg mm rows");
+                check(clSetKernelArg(k, 6, sizeof(int), &w.nblk), "arg mm nblk");
+                check(clSetKernelArg(k, 7, sizeof(int), &t0), "arg mm tok_off");
+                check(clSetKernelArg(k, 8, sizeof(int), &x_stride), "arg mm x_stride");
+                check(clSetKernelArg(k, 9, sizeof(int), &add_res), "arg mm add_res");
+                run(k, static_cast<size_t>(w.rows), kMmLocal, "matmul_q8");
+            }
+        };
+
+        int in_base = 0, out_base = 0;
         for (size_t li = 0; li < layers.size(); ++li) {
             Layer &L = layers[li];
 
-            check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x.m), "arg rms x");
+            check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x), "arg rms x");
             check(clSetKernelArg(k_rms, 1, sizeof(cl_mem), &L.attn_norm), "arg rms w");
-            check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &h.m), "arg rms out");
+            check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &h), "arg rms out");
             check(clSetKernelArg(k_rms, 3, sizeof(int), &E), "arg rms n");
             check(clSetKernelArg(k_rms, 4, sizeof(float), &c.rms_eps), "arg rms eps");
-            int in_base = 0, out_base = 0;
             check(clSetKernelArg(k_rms, 5, sizeof(int), &in_base), "arg rms in_base");
             check(clSetKernelArg(k_rms, 6, sizeof(int), &out_base), "arg rms out_base");
             run(k_rms, static_cast<size_t>(n) * local, local, "rmsnorm");
 
-            // One lane per output row: the sweep of the weights yields the
-            // finished row directly, so there is no partial buffer to reduce.
-            auto matmul_tokens = [&](QMat &w, cl_mem src, cl_mem dst) {
-                for (int t0 = 0; t0 < n; t0 += kTokChunk) {
-                    const int nt = std::min(kTokChunk, n - t0);
-                    // Three tokens ride the four-slot kernel with a slack token;
-                    // the activation buffers are allocated with one spare row.
-                    cl_kernel k = nt == 1 ? k_t1 : (nt == 2 ? k_t2 : k_t4);
-                    check(clSetKernelArg(k, 0, sizeof(cl_mem), &w.lo), "arg mm LO");
-                    check(clSetKernelArg(k, 1, sizeof(cl_mem), &w.hi), "arg mm HI");
-                    check(clSetKernelArg(k, 2, sizeof(cl_mem), &w.st), "arg mm ST");
-                    check(clSetKernelArg(k, 3, sizeof(cl_mem), &src), "arg mm x");
-                    check(clSetKernelArg(k, 4, sizeof(cl_mem), &dst), "arg mm y");
-                    check(clSetKernelArg(k, 5, sizeof(int), &w.rows), "arg mm rows");
-                    check(clSetKernelArg(k, 6, sizeof(int), &w.nblk), "arg mm nblk");
-                    check(clSetKernelArg(k, 7, sizeof(int), &t0), "arg mm tok_off");
-                    run(k, static_cast<size_t>(w.rows), kMmLocal, "matmul_q8");
-                }
-            };
+            // Combined [q | k | v] projection.
+            matmul_tokens(L.qkv, h, qkv, E, 0);
 
-            matmul_tokens(L.q, h.m, q.m);
-            matmul_tokens(L.k, h.m, k.m);
-            matmul_tokens(L.v, h.m, v.m);
+            // QK RMSNorm + RoPE over the combined qkv slices.
+            int k_off = QD;
+            check(clSetKernelArg(k_hnr, 0, sizeof(cl_mem), &qkv), "arg qk qkv");
+            check(clSetKernelArg(k_hnr, 1, sizeof(cl_mem), &L.q_norm), "arg qk q_norm");
+            check(clSetKernelArg(k_hnr, 2, sizeof(cl_mem), &L.k_norm), "arg qk k_norm");
+            check(clSetKernelArg(k_hnr, 3, sizeof(int), &H), "arg qk H");
+            check(clSetKernelArg(k_hnr, 4, sizeof(int), &HK), "arg qk HK");
+            check(clSetKernelArg(k_hnr, 5, sizeof(int), &D), "arg qk D");
+            check(clSetKernelArg(k_hnr, 6, sizeof(float), &c.rms_eps), "arg qk eps");
+            check(clSetKernelArg(k_hnr, 7, sizeof(float), &c.rope_theta), "arg qk theta");
+            int token_stride = qkv_dim;
+            check(clSetKernelArg(k_hnr, 8, sizeof(int), &token_stride), "arg qk stride");
+            check(clSetKernelArg(k_hnr, 9, sizeof(int), &k_off), "arg qk k_off");
+            run(k_hnr, static_cast<size_t>(n) * (H + HK) * static_cast<size_t>(D),
+                static_cast<size_t>(D), "qk_norm_rope");
 
-            // Per-head QK-norm + RoPE.
-            auto hnr = [&](cl_mem vec, cl_mem w, int heads) {
-                check(clSetKernelArg(k_hnr, 0, sizeof(cl_mem), &vec), "arg hnr v");
-                check(clSetKernelArg(k_hnr, 1, sizeof(cl_mem), &w), "arg hnr w");
-                check(clSetKernelArg(k_hnr, 2, sizeof(int), &heads), "arg hnr heads");
-                check(clSetKernelArg(k_hnr, 3, sizeof(int), &D), "arg hnr D");
-                check(clSetKernelArg(k_hnr, 4, sizeof(float), &c.rms_eps), "arg hnr eps");
-                check(clSetKernelArg(k_hnr, 5, sizeof(float), &c.rope_theta), "arg hnr theta");
-                run(k_hnr, static_cast<size_t>(n) * heads * local, local, "head_norm_rope");
-            };
-            hnr(q.m, L.q_norm, H);
-            hnr(k.m, L.k_norm, HK);
-
-            // Attention.
-            const size_t lmem = static_cast<size_t>(n) * sizeof(float) + static_cast<size_t>(D) * sizeof(float);
-            check(clSetKernelArg(k_attn, 0, sizeof(cl_mem), &q.m), "arg attn q");
-            check(clSetKernelArg(k_attn, 1, sizeof(cl_mem), &k.m), "arg attn k");
-            check(clSetKernelArg(k_attn, 2, sizeof(cl_mem), &v.m), "arg attn v");
-            check(clSetKernelArg(k_attn, 3, sizeof(cl_mem), &attn.m), "arg attn out");
-            check(clSetKernelArg(k_attn, 4, sizeof(int), &n), "arg attn n");
-            check(clSetKernelArg(k_attn, 5, sizeof(int), &H), "arg attn H");
-            check(clSetKernelArg(k_attn, 6, sizeof(int), &HK), "arg attn HK");
-            check(clSetKernelArg(k_attn, 7, sizeof(int), &D), "arg attn D");
-            check(clSetKernelArg(k_attn, 8, lmem, nullptr), "arg attn scores");
-            check(clSetKernelArg(k_attn, 9, static_cast<size_t>(D) * sizeof(float), nullptr),
+            // Attention over the combined qkv slices.
+            const int v_off = QD + KD;
+            const size_t scores_mem = static_cast<size_t>(n) * sizeof(float);
+            check(clSetKernelArg(k_attn, 0, sizeof(cl_mem), &qkv), "arg attn qkv");
+            check(clSetKernelArg(k_attn, 1, sizeof(cl_mem), &attn), "arg attn out");
+            check(clSetKernelArg(k_attn, 2, sizeof(int), &n), "arg attn n");
+            check(clSetKernelArg(k_attn, 3, sizeof(int), &H), "arg attn H");
+            check(clSetKernelArg(k_attn, 4, sizeof(int), &HK), "arg attn HK");
+            check(clSetKernelArg(k_attn, 5, sizeof(int), &D), "arg attn D");
+            check(clSetKernelArg(k_attn, 6, sizeof(int), &token_stride), "arg attn stride");
+            check(clSetKernelArg(k_attn, 7, sizeof(int), &k_off), "arg attn k_off");
+            check(clSetKernelArg(k_attn, 8, sizeof(int), &v_off), "arg attn v_off");
+            check(clSetKernelArg(k_attn, 9, scores_mem, nullptr), "arg attn scores");
+            check(clSetKernelArg(k_attn, 10, static_cast<size_t>(D) * sizeof(float), nullptr),
                   "arg attn red");
             run(k_attn, static_cast<size_t>(n) * H * static_cast<size_t>(D),
                 static_cast<size_t>(D), "attention");
 
-            // Output projection, then residual.
-            matmul_tokens(L.o, attn.m, proj.m);
-            check(clSetKernelArg(k_add, 0, sizeof(cl_mem), &x.m), "arg add dst");
-            check(clSetKernelArg(k_add, 1, sizeof(cl_mem), &proj.m), "arg add src");
-            int total = n * E;
-            check(clSetKernelArg(k_add, 2, sizeof(int), &total), "arg add total");
-            run1d(k_add, total, local, "add");
+            // Output projection with the residual add in its epilogue.
+            matmul_tokens(L.o, attn, x, QD, 1);
 
-            // Feed-forward norm + SwiGLU.
-            check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x.m), "arg rms x");
+            // Feed-forward norm.
+            check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x), "arg rms x");
             check(clSetKernelArg(k_rms, 1, sizeof(cl_mem), &L.ffn_norm), "arg rms w");
-            check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &h.m), "arg rms out");
+            check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &h), "arg rms out");
             check(clSetKernelArg(k_rms, 3, sizeof(int), &E), "arg rms n");
             check(clSetKernelArg(k_rms, 4, sizeof(float), &c.rms_eps), "arg rms eps");
             check(clSetKernelArg(k_rms, 5, sizeof(int), &in_base), "arg rms in_base");
             check(clSetKernelArg(k_rms, 6, sizeof(int), &out_base), "arg rms out_base");
             run(k_rms, static_cast<size_t>(n) * local, local, "rmsnorm");
 
-            matmul_tokens(L.gate, h.m, gate.m);
-            matmul_tokens(L.up, h.m, up.m);
+            // Combined gate+up projection, then in-place SwiGLU on the gate half.
+            matmul_tokens(L.gu, h, gu, E, 0);
             int gtotal = n * FF;
-            check(clSetKernelArg(k_swiglu, 0, sizeof(cl_mem), &gate.m), "arg swiglu gate");
-            check(clSetKernelArg(k_swiglu, 1, sizeof(cl_mem), &up.m), "arg swiglu up");
-            check(clSetKernelArg(k_swiglu, 2, sizeof(int), &gtotal), "arg swiglu total");
+            check(clSetKernelArg(k_swiglu, 0, sizeof(cl_mem), &gu), "arg swiglu gu");
+            check(clSetKernelArg(k_swiglu, 1, sizeof(int), &n), "arg swiglu n");
+            check(clSetKernelArg(k_swiglu, 2, sizeof(int), &FF), "arg swiglu ff");
             run1d(k_swiglu, gtotal, local, "swiglu");
 
-            matmul_tokens(L.down, gate.m, down.m);
-            check(clSetKernelArg(k_add, 0, sizeof(cl_mem), &x.m), "arg add dst");
-            check(clSetKernelArg(k_add, 1, sizeof(cl_mem), &down.m), "arg add src");
-            check(clSetKernelArg(k_add, 2, sizeof(int), &total), "arg add total");
-            run1d(k_add, total, local, "add");
+            // Down projection reads the gate half of gu and adds the residual.
+            matmul_tokens(L.down, gu, x, 2 * FF, 1);
         }
 
         // Last-token output norm, then L2 normalize on the GPU.
-        int in_base = n - 1, out_base = 0;
-        check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x.m), "arg final rms x");
+        in_base = n - 1;
+        out_base = 0;
+        check(clSetKernelArg(k_rms, 0, sizeof(cl_mem), &x), "arg final rms x");
         check(clSetKernelArg(k_rms, 1, sizeof(cl_mem), &out_norm), "arg final rms w");
-        check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &last.m), "arg final rms out");
+        check(clSetKernelArg(k_rms, 2, sizeof(cl_mem), &last), "arg final rms out");
         check(clSetKernelArg(k_rms, 3, sizeof(int), &E), "arg final rms n");
         check(clSetKernelArg(k_rms, 4, sizeof(float), &c.rms_eps), "arg final rms eps");
         check(clSetKernelArg(k_rms, 5, sizeof(int), &in_base), "arg final rms in_base");
         check(clSetKernelArg(k_rms, 6, sizeof(int), &out_base), "arg final rms out_base");
         run(k_rms, static_cast<size_t>(local), local, "rmsnorm");
 
-        check(clSetKernelArg(k_l2, 0, sizeof(cl_mem), &last.m), "arg l2 v");
+        check(clSetKernelArg(k_l2, 0, sizeof(cl_mem), &last), "arg l2 v");
         check(clSetKernelArg(k_l2, 1, sizeof(int), &E), "arg l2 n");
         run(k_l2, static_cast<size_t>(local), local, "l2norm");
 
         out.resize(static_cast<size_t>(E));
-        check(clEnqueueReadBuffer(queue, last.m, CL_TRUE, 0, static_cast<size_t>(E) * sizeof(float),
+        check(clEnqueueReadBuffer(queue, last, CL_TRUE, 0, static_cast<size_t>(E) * sizeof(float),
                                   out.data(), 0, nullptr, nullptr),
               "clEnqueueReadBuffer");
         ++transfers;

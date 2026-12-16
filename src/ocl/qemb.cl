@@ -49,13 +49,14 @@ __kernel void matmul_q8_t1(__global const uchar *LO,
                            __global float *y,
                            int rows,
                            int nblk,
-                           int tok_off) {
+                           int tok_off,
+                           int x_stride,
+                           int add_res) {
     const int gid = (int)get_global_id(0);
     if (gid >= rows) return;
-    const int cols = nblk << 5;
     const size_t wb = ((size_t)(gid >> 5) * nblk) * 512 + (size_t)(gid & 31) * 16;
     const size_t so = ((size_t)(gid >> 5) * nblk) * 32 + (size_t)(gid & 31);
-    const __global float *xp = x + (size_t)tok_off * cols;
+    const __global float *xp = x + (size_t)tok_off * x_stride;
     float4 acc = (float4)0;
     for (int cb = 0; cb < nblk; ++cb) {
         const size_t o = wb + (size_t)cb * 512;
@@ -63,28 +64,29 @@ __kernel void matmul_q8_t1(__global const uchar *LO,
         const char16 q1 = as_char16(vload16(0, HI + o));
         acc += dotblk_g(q0, q1, xp + (cb << 5)) * ST[so + (size_t)cb * 32];
     }
-    y[(size_t)tok_off * rows + gid] = acc.x + acc.y + acc.z + acc.w;
+    const float s = acc.x + acc.y + acc.z + acc.w;
+    const size_t yi = (size_t)tok_off * rows + gid;
+    y[yi] = add_res ? y[yi] + s : s;
 }
 
 // Two or more tokens: the activation block is the same for every row in the
 // work-group, so it is staged in local memory once per block and shared.
+// Two local slots are alternated, so one barrier per block is enough: the next
+// block writes the other slot while warps still read the current one.
 //
 // Accumulators are named registers, never an indexed array: a private array
 // with a runtime index is rejected by this driver's shader translator.
-#define ACC_1(SC) acc0 += dotblk_l(q0, q1, XL + 0 * 32) * (SC);
-#define ACC_2(SC) ACC_1(SC) acc1 += dotblk_l(q0, q1, XL + 1 * 32) * (SC);
-#define ACC_3(SC) ACC_2(SC) acc2 += dotblk_l(q0, q1, XL + 2 * 32) * (SC);
-#define ACC_4(SC) ACC_3(SC) acc3 += dotblk_l(q0, q1, XL + 3 * 32) * (SC);
+#define ACC_1(SC) acc0 += dotblk_l(q0, q1, XL + xlo + 0 * 32) * (SC);
+#define ACC_2(SC) ACC_1(SC) acc1 += dotblk_l(q0, q1, XL + xlo + 1 * 32) * (SC);
+#define ACC_3(SC) ACC_2(SC) acc2 += dotblk_l(q0, q1, XL + xlo + 2 * 32) * (SC);
+#define ACC_4(SC) ACC_3(SC) acc3 += dotblk_l(q0, q1, XL + xlo + 3 * 32) * (SC);
 
-#define STG_1 XL[0 * 32 + lid] = x[(size_t)(tok_off + 0) * cols + (size_t)(cb << 5) + lid];
-#define STG_2 STG_1 XL[1 * 32 + lid] = x[(size_t)(tok_off + 1) * cols + (size_t)(cb << 5) + lid];
-#define STG_3 STG_2 XL[2 * 32 + lid] = x[(size_t)(tok_off + 2) * cols + (size_t)(cb << 5) + lid];
-#define STG_4 STG_3 XL[3 * 32 + lid] = x[(size_t)(tok_off + 3) * cols + (size_t)(cb << 5) + lid];
+#define STG(TOK) XL[xlo + (TOK) * 32 + lid] = \
+    x[(size_t)(tok_off + (TOK)) * x_stride + (size_t)(cb << 5) + lid];
 
-#define WR_0 y[(size_t)(tok_off + 0) * rows + row] = acc0.x + acc0.y + acc0.z + acc0.w;
-#define WR_1 WR_0 y[(size_t)(tok_off + 1) * rows + row] = acc1.x + acc1.y + acc1.z + acc1.w;
-#define WR_2 WR_1 y[(size_t)(tok_off + 2) * rows + row] = acc2.x + acc2.y + acc2.z + acc2.w;
-#define WR_3 WR_2 y[(size_t)(tok_off + 3) * rows + row] = acc3.x + acc3.y + acc3.z + acc3.w;
+#define WR(TOK, ACC) y[(size_t)(tok_off + (TOK)) * rows + row] = \
+    add_res ? y[(size_t)(tok_off + (TOK)) * rows + row] + (ACC).x + (ACC).y + (ACC).z + (ACC).w \
+            : (ACC).x + (ACC).y + (ACC).z + (ACC).w;
 
 #define DEF_MULTI(NAME, NT, ACCSTMT, STGSTMT, WSTMT)                                     \
 __kernel void NAME(__global const uchar *LO,                                             \
@@ -94,17 +96,19 @@ __kernel void NAME(__global const uchar *LO,                                    
                    __global float *y,                                                    \
                    int rows,                                                             \
                    int nblk,                                                             \
-                   int tok_off) {                                                        \
+                   int tok_off,                                                          \
+                   int x_stride,                                                         \
+                   int add_res) {                                                        \
     const int lid = (int)get_local_id(0);                                                \
     const int gid = (int)get_global_id(0);                                               \
     const int row = gid < rows ? gid : rows - 1;                                         \
-    const int cols = nblk << 5;                                                          \
     const int lane = row & 31;                                                           \
-    __local float XL[NT * 32];                                                           \
+    __local float XL[NT * 64];                                                           \
     const size_t wb = ((size_t)(row >> 5) * nblk) * 512 + (size_t)lane * 16;             \
     const size_t so = ((size_t)(row >> 5) * nblk) * 32 + (size_t)lane;                   \
     float4 acc0 = (float4)0, acc1 = (float4)0, acc2 = (float4)0, acc3 = (float4)0;        \
     for (int cb = 0; cb < nblk; ++cb) {                                                  \
+        const int xlo = (cb & 1) * NT * 32;                                              \
         if (lid < 32) { STGSTMT }                                                        \
         barrier(CLK_LOCAL_MEM_FENCE);                                                    \
         const size_t o = wb + (size_t)cb * 512;                                          \
@@ -112,13 +116,13 @@ __kernel void NAME(__global const uchar *LO,                                    
         const char16 q1 = as_char16(vload16(0, HI + o));                                 \
         const float sc = ST[so + (size_t)cb * 32];                                       \
         ACCSTMT                                                                          \
-        barrier(CLK_LOCAL_MEM_FENCE);                                                    \
     }                                                                                    \
     if (gid < rows) { WSTMT }                                                            \
 }
 
-DEF_MULTI(matmul_q8_t2, 2, ACC_2(sc), STG_2, WR_1)
-DEF_MULTI(matmul_q8_t4, 4, ACC_4(sc), STG_4, WR_3)
+DEF_MULTI(matmul_q8_t2, 2, ACC_2(sc), STG(0) STG(1), WR(0, acc0) WR(1, acc1))
+DEF_MULTI(matmul_q8_t4, 4, ACC_4(sc), STG(0) STG(1) STG(2) STG(3),
+          WR(0, acc0) WR(1, acc1) WR(2, acc2) WR(3, acc3))
 
 // There is no three-token kernel: this driver's shader translator rejects that
 // shape outright, whatever it contains. A three-token remainder runs on the
@@ -181,18 +185,37 @@ __kernel void rmsnorm(__global const float *x,
     for (int c = lid; c < n; c += ls) orow[c] = xr[c] * inv * w[c];
 }
 
-// Per-head RMSNorm followed by NeoX-style RoPE. One work-group per (token, head).
-__kernel void head_norm_rope(__global float *v,
-                             __global const float *w,
-                             int heads,
-                             int D,
-                             float eps,
-                             float theta) {
-    const int g = get_group_id(0);
-    const int pos = g / heads;
-    const int lid = get_local_id(0);
-    const int ls = get_local_size(0);
-    __global float *p = v + (size_t)g * D;
+// Per-head RMSNorm followed by NeoX-style RoPE for Q and K together.
+// One work-group per (token, head). `qkv` holds per-token slices of
+// [q (H*D) | k (HK*D) | v (HK*D)], so k starts at `k_off` within each token.
+__kernel void qk_norm_rope(__global float *qkv,
+                           __global const float *q_norm,
+                           __global const float *k_norm,
+                           int H,
+                           int HK,
+                           int D,
+                           float eps,
+                           float theta,
+                           int token_stride,
+                           int k_off) {
+    const int g = (int)get_group_id(0);
+    const int tot = H + HK;
+    const int pos = g / tot;
+    const int idx = g - pos * tot;
+    const int lid = (int)get_local_id(0);
+    const int ls = (int)get_local_size(0);
+    int head, off;
+    __global const float *w;
+    if (idx < H) {
+        head = idx;
+        off = 0;
+        w = q_norm;
+    } else {
+        head = idx - H;
+        off = k_off;
+        w = k_norm;
+    }
+    __global float *p = qkv + (size_t)pos * token_stride + off + (size_t)head * D;
     __local float red[256];
     float ss = 0.0f;
     for (int c = lid; c < D; c += ls) ss += p[c] * p[c];
@@ -213,25 +236,30 @@ __kernel void head_norm_rope(__global float *v,
 }
 
 // Causal attention for one (token, head). Local size must equal D.
-__kernel void attention(__global const float *q,
-                        __global const float *k,
-                        __global const float *v,
+// Reads Q, K and V from the combined per-token qkv slice and writes a
+// contiguous [n][H][D] output buffer.
+__kernel void attention(__global const float *qkv,
                         __global float *out,
                         int n,
                         int H,
                         int HK,
                         int D,
+                        int token_stride,
+                        int k_off,
+                        int v_off,
                         __local float *scores,
                         __local float *red) {
-    const int g = get_group_id(0);
+    const int g = (int)get_group_id(0);
     const int i = g / H;
     const int hh = g - i * H;
     const int kvh = hh / (H / HK);
-    const int lid = get_local_id(0);
-    __global const float *qi = q + ((size_t)i * H + hh) * D;
+    const int lid = (int)get_local_id(0);
+    __global const float *qi = qkv + (size_t)i * token_stride + (size_t)hh * D;
+    __global const float *kb = qkv + k_off;
+    __global const float *vb = qkv + v_off;
 
     for (int j = lid; j <= i; j += D) {
-        __global const float *kj = k + ((size_t)j * HK + kvh) * D;
+        __global const float *kj = kb + (size_t)j * token_stride + (size_t)kvh * D;
         float acc = 0.0f;
         for (int d = 0; d < D; ++d) acc += qi[d] * kj[d];
         scores[j] = acc * rsqrt((float)D);
@@ -256,21 +284,22 @@ __kernel void attention(__global const float *q,
     if (lid < D) {
         float acc = 0.0f;
         for (int j = 0; j <= i; ++j) {
-            acc += (scores[j] / sum) * v[((size_t)j * HK + kvh) * D + lid];
+            acc += (scores[j] / sum) * vb[(size_t)j * token_stride + (size_t)kvh * D + lid];
         }
         out[((size_t)i * H + hh) * D + lid] = acc;
     }
 }
 
-// gate = silu(gate) * up, elementwise.
-__kernel void swiglu(__global float *gate, __global const float *up, int total) {
-    const int i = get_global_id(0);
-    if (i < total) gate[i] = (gate[i] / (1.0f + exp(-gate[i]))) * up[i];
-}
-
-__kernel void add_inplace(__global float *dst, __global const float *src, int total) {
-    const int i = get_global_id(0);
-    if (i < total) dst[i] += src[i];
+// gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.
+__kernel void swiglu(__global float *gu, int n, int ff) {
+    const int total = n * ff;
+    const int i = (int)get_global_id(0);
+    if (i >= total) return;
+    const int t = i / ff;
+    const int c = i - t * ff;
+    __global float *base = gu + (size_t)t * 2 * (size_t)ff;
+    const float g = base[c];
+    base[c] = (g / (1.0f + exp(-g))) * base[ff + c];
 }
 
 __kernel void l2norm(__global float *v, int n) {
