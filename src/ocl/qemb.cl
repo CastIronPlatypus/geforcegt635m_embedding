@@ -41,9 +41,17 @@ inline float4 dotblk_l(char16 q0, char16 q1, __local const float4 *xp) {
     return r + dot16x4(q1, p0, p1, p2, p3);
 }
 
-// Single token: activations are read straight from global memory (every lane of
-// the warp reads the same words, so they are a broadcast served from L1). No
-// local memory and no barriers keeps warps free to slide past each other.
+// Single token: activations are read straight from global memory through
+// aligned float4 pointers (every lane of the warp reads the same words, so
+// they are served from L1). The same 4-weight chunk schedule as t2/t4 keeps
+// register pressure low and is faster than the old float4-accumulator loop.
+#define CHUNK1(QA, QB, QC, QD, C) do { \
+    const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)); \
+    const float4 p = xbase[(cb << 3) + (C)]; \
+    s = fma(w.x, p.x, s); s = fma(w.y, p.y, s); \
+    s = fma(w.z, p.z, s); s = fma(w.w, p.w, s); \
+} while (0)
+
 __kernel void matmul_q8_t1(__global const uint4 *LO,
                            __global const uint4 *HI,
                            __global const float *ST,
@@ -56,20 +64,29 @@ __kernel void matmul_q8_t1(__global const uint4 *LO,
                            int add_res) {
     const int gid = (int)get_global_id(0);
     if (gid >= rows) return;
-    const size_t wb = ((size_t)(gid >> 5) * nblk) * 32 + (size_t)(gid & 31);
-    const size_t so = ((size_t)(gid >> 5) * nblk) * 32 + (size_t)(gid & 31);
-    const __global float4 *xp =
-        (__global const float4 *)(x + (size_t)tok_off * x_stride);
-    float4 acc = (float4)0;
+    const int lane = gid & 31;
+    const int wb = (gid >> 5) * nblk * 32 + lane;
+    const __global float4 *xbase =
+        (const __global float4 *)(x + (size_t)tok_off * x_stride);
+    float acc = 0.0f;
     for (int cb = 0; cb < nblk; ++cb) {
-        const size_t o = wb + (size_t)cb * 32;
+        const int o = wb + cb * 32;
         const char16 q0 = as_char16(LO[o]);
         const char16 q1 = as_char16(HI[o]);
-        acc += dotblk_g(q0, q1, xp + (size_t)cb * 8) * ST[so + (size_t)cb * 32];
+        const float sc = ST[wb + cb * 32];
+        float s = 0.0f;
+        CHUNK1(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+        CHUNK1(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+        CHUNK1(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+        CHUNK1(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        CHUNK1(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+        CHUNK1(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+        CHUNK1(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+        CHUNK1(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        acc = fma(s, sc, acc);
     }
-    const float s = acc.x + acc.y + acc.z + acc.w;
     const size_t yi = (size_t)tok_off * rows + gid;
-    y[yi] = add_res ? y[yi] + s : s;
+    y[yi] = add_res ? y[yi] + acc : acc;
 }
 
 // Two or more tokens: the activation block is staged in local memory once per
