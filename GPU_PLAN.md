@@ -4,6 +4,21 @@ This document records the measured state, the research findings, the proposed
 changes, and the order to try them. The target is a 10x faster GPU forward pass
 on the Fermi card, with no CPU compute engine.
 
+## Resume state (2026-12-16)
+
+- Last verified commit: latest on `main` (pushed). See `git log -1`.
+- GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
+  2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
+  t4) are covered.
+- Best warm timings (non-verbose): 3 tokens 0.82 s; 16 tokens 3.34 s;
+  17 tokens 3.87 s. CPU: 1.30 s; 6.84 s; 7.28 s.
+- Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
+  user. Main wall: matmul throughput at ~0.6 GB/s effective weight rate
+  (785 ms of the 821 ms 3-token call).
+- Next experiments: (1) pstate/clock check with user help (bead 8eg);
+  (2) microbenchmark ladder + NIR dump for the matmul kernel (bead evc);
+  (3) row-blocked, split-K, lower-barrier Q8 GEMM rewrite (bead qsx).
+
 ## Host access
 
 - LAN address of the laptop (hostname `darksloth`): **`10.0.0.189`**, user
@@ -22,53 +37,63 @@ on the Fermi card, with no CPU compute engine.
   with `RUSTICL_ENABLE=nouveau ./build/qemb-ocl <model> "text"`.
 - Clock state: `/sys/kernel/debug/dri/0/pstate` (may need root).
 
-## Baseline
+## Baseline (verified on the card)
 
-Warm runs on `darksloth` with `RUSTICL_ENABLE=nouveau`, before this pass:
+Measured on `darksloth` (GT 635M, NVC1) with `RUSTICL_ENABLE=nouveau`, warm
+non-verbose, after the fused-kernel pass and after reverting the local
+double-buffer experiment:
 
-| input | GPU forward | GPU per call | CPU reference |
-|---|---|---|---|
-| "hello world" (3 tokens) | 0.87 s | 1.82 s | 1.34 s |
-| 16-token sentence | 2.13 s | 3.08 s | 6.01 s |
+| input | GPU forward (warm) | CPU reference |
+|---|---|---|
+| "hello world" (3 tokens) | 0.82 s (818.7, 820.7, 823.9 ms) | 1.30 s |
+| 16-token input | 3.34 s (3332.4, 3341.6 ms) | 6.84 s |
 
-"Per call" includes the one-time weight repack (0.94 s at load). The model has
-440.4M layer weights. At Q8_0 (1.0625 B/weight) that is 468 MB. The repacked
-layout (`LO` 16 B + `HI` 16 B + fp32 scale 4 B per 32 weights) is 1.125 B/weight,
-so one full sweep is **495 MB**, not the 364 MiB written earlier in the README.
+17-token input: 3.87 s GPU, 7.28 s CPU. First call in a process adds the
+one-time load: program build ~30 ms + pack+upload ~1.0 s. The pre-fusion build
+measured 0.83 s for 3 tokens and 3.87 s for 17 tokens, so the fusion pass gained
+about 1-2%.
+
+The earlier table (0.87 s / 2.13 s) was from before this pass, and the 2.13 s
+point could not be reproduced with either the pre-fusion or the fused build.
+
+Correctness: the fused GPU path matches the CPU path on the card at 2, 3, 5, 7,
+9, 10, 16 and 17 tokens (all matmul paths t1, t2, t4); fingerprints differ by at
+most 2e-6 (last-digit rounding). The CPU path matches HuggingFace transformers
+Q8_0 at 1e-6.
+
+Weight sweep: 440.4M layer weights. At Q8_0 (1.0625 B/weight) 468 MB; the
+repacked layout (`LO` 16 B + `HI` 16 B + fp32 scale 4 B per 32 weights =
+1.125 B/weight) is **495 MB** per sweep.
 
 ## What the timings say
 
-The current code launches one kernel per operation. For 3 tokens:
+Verbose stage profile on the card for the fused build, 3 tokens (device times):
 
-- 15 launches per layer x 28 layers + embed + final norm + L2 = **423 launches**.
-- For 16 tokens, each of the 7 matrix multiplies runs 4 four-token chunks, so
-  each layer has 36 launches: **1011 launches**.
+- `matmul_q8`: 785.1 ms
+- `attention`: 18.5 ms
+- `qk_norm_rope`: 5.5 ms
+- `rmsnorm`: 4.2 ms
+- `swiglu`: 2.3 ms
+- `embed_q8`: 0.3 ms
+- `l2norm`: 0.1 ms
+- sum ~816 ms; warm wall ~821 ms, so all launch gaps are only ~5 ms.
 
-Fitting the two measured points to "fixed cost per call + cost per 4-token
-chunk" gives:
+Pre-fusion verbose was nearly identical: matmul 783 ms, non-matmul ~31 ms,
+warm wall 827-837 ms. The old guess of ~0.45 s per call of launch gap was wrong;
+it came from the unreproducible 16-token point. Real cost per weight sweep is
+~0.78-0.83 s: 16 tokens = 4 chunks of 4 tokens = 3.34 s; 17 tokens = 4 chunks
+plus one t1 chunk = 3.87 s.
 
-- **0.45 s fixed per call**, independent of token count.
-- **0.42 s per 4-token chunk**, independent of token count within the chunk.
+So there is one wall: **GEMM throughput**. Effective weight rate is
+495 MB / 0.83 s ≈ 0.6 GB/s, versus ~16 GB/s pure stream and ~31 GMAC/s
+register compute. Three tokens do 1.32 GMAC in 785 ms = 1.7 GMAC/s. Non-matmul
+kernels are ~4% of forward time. Launch fusion and a persistent megakernel can
+save only a few ms, not 10x.
 
-The fixed part has 227 non-matmul launches (RMSNorm, RoPE, attention, add,
-SwiGLU, embed, norm, L2). Their GPU work is tiny, so ~2 ms per dispatch is
-driver/host gap: the GPU sits idle for about half of a 3-token call. The
-0.42 s chunk contains 196 matmul launches (~2.1 ms each), which is either
-streaming/dotting at ~1.2 GB/s effective or launch-gap dominated, or a mix of
-both. One measurement on the card separates those two cases.
-
-So there are two walls:
-
-1. **Dispatch overhead**: ~423 tiny-to-medium kernels per call, each costing
-   about 2 ms of wall-clock gap on rusticl/nouveau.
-2. **GEMM throughput**: effective weight rate around 1.2 GB/s versus a measured
-   pure-stream ceiling of ~16 GB/s and a register-compute ceiling of
-   ~31 GMAC/s.
-
-A 10x target is 87 ms for 3 tokens and 213 ms for 16 tokens. The 16-token case
-is 7.04 GMAC of arithmetic; at 31 GMAC/s that is 227 ms of FMA alone, so 10x
-there needs higher effective FMA rate (closer to the full-clock peak) or fewer
-wasted operations, not just launch cuts.
+Corrected 10x targets: **82 ms** for 3 tokens and **334 ms** for 16 tokens
+(from 0.82 s and 3.34 s). 16 tokens is 7.04 GMAC; at 31 GMAC/s that is 227 ms
+of FMA alone, so 10x needs a much higher effective rate (clock and/or issue
+mix) and may also need fewer weight bytes.
 
 ## Research findings
 
@@ -77,7 +102,10 @@ wasted operations, not just launch cuts.
 - GF108: 2 SMs x 48 FP32 cores = 96 cores, 32K 32-bit registers per SM,
   63 registers/thread max, 48 resident warps (1536 threads) per SM, 48 KB
   shared per block, 32 banks x 4 bytes. CC 2.1 adds 8 SFUs per SM.
+
 ### Per-SM throughput and kernel design
+
+- Per SM per clock (CUDA 5.0 guide, Table 2, CC 2.1 column):
   - FP32 add/mul/FMA: **48 lanes**
   - INT32 add/logical/compare: 48 lanes
   - INT32 multiply/multiply-add (IMAD): **16 lanes**
@@ -182,61 +210,58 @@ on similar Ivy Bridge parts. Current CPU reference runs at ~1 GMAC/s (1.34 s for
 
 ### P0: verify the clock
 
-Check `/sys/kernel/debug/dri/0/pstate` on `darksloth`; if in a low state, switch
-to the high state (root) or test `nouveau-fix`. Re-measure. This can be a free
-2-3x and changes every later number.
+`/sys/kernel/debug/dri` is root-only, so `jared` cannot read pstate. Ask the
+user to run `cat /sys/kernel/debug/dri/0/pstate` and, if it shows a low state,
+try writing the high state (such as `0f`) to that file, or test `nouveau-fix`
+for GF108. Re-measure. This can be a free 2-3x and changes every later number.
 
 ### P1: measure before deeper kernel work
 
-1. Run one matmul kernel alone with device events; run many identical kernels
-   back-to-back. This separates launch gap from device time.
-2. Microbenchmark ladder with the current weight layout: weights-only load ->
+Done: verbose profile shows matmul 785 ms and all other kernels ~31 ms of a
+0.82 s warm call; launch gaps are ~5 ms. Remaining:
+
+1. Microbenchmark ladder with the current weight layout: weights-only load ->
    load + convert -> load + convert + FMA (1 token and 4 tokens), with and
    without local x staging, with and without barriers, with 1/2/4 rows per lane.
-3. Dump NIR (`RUSTICL_DEBUG=nir` with cache disabled) and check that `vload16`
+2. Dump NIR (`RUSTICL_DEBUG=nir` with cache disabled) and check that `vload16`
    becomes `LDG.128` and that there are no local-memory spills. Expect low
    register counts because the compiler has no occupancy cap.
+3. Measure one 4-token matmul alone to confirm the ~0.6 GB/s effective weight
+   rate and test row-blocked / split-K variants.
 
-### P2: cut launches and fixed per-call cost
+### P2: cut launches and fixed per-call cost (done; small gain)
 
-Implemented in this pass (build-tested; needs GPU re-verification when the host
-is reachable):
+Implemented, built on the laptop, and verified on the card:
 
-- Cache activation buffers in the engine instead of creating 13 `cl_mem`
-  buffers per embed call; reuse a token buffer via `clEnqueueWriteBuffer`.
-- Concatenate Q, K, V weights into one 4096-row matrix and one matmul launch.
-  Output is a single per-token 4096-wide slice `[q | k | v]`.
-- Fuse head RMSNorm + RoPE for Q and K into one kernel (`qk_norm_rope`), using
-  the combined QKV slice layout.
-- Concatenate gate and up weights into one 6144-row matrix and one matmul
-  launch; SwiGLU runs in place on the combined buffer, writing the gate half.
-- Fold the residual add into the O-projection and down-projection matmuls
-  (`add_res` flag): those projections write directly into the residual buffer.
-- Double-buffer the local activation block in the multi-token kernels so the
-  second barrier per block is removed (1 barrier per block instead of 2).
+- Cache activation buffers and reuse a token buffer via `clEnqueueWriteBuffer`.
+- Concatenate Q, K, V weights into one 4096-row matrix and one matmul launch;
+  output is a single per-token 4096-wide slice `[q | k | v]`.
+- Fuse QK RMSNorm + RoPE into one kernel (`qk_norm_rope`).
+- Concatenate gate and up into one 6144-row matrix; SwiGLU runs in place on the
+  combined buffer, writing the gate half.
+- Fold residual add into the O and down projection epilogues (`add_res` flag).
+- Keep the fixed local activation buffer with two barriers per block.
+  Alternating two local slots to drop a barrier made matmuls exactly 2x slower
+  on this driver (matmul device time 785 -> 1562 ms for 3 tokens) with identical
+  output; it was reverted. Do not retry runtime local offsets without checking
+  the generated code.
 
-Launch count after this pass: 9 per layer for one chunk (RMSNorm attn, QKV,
-QK-norm+RoPE, attention, O+residual, RMSNorm ffn, gate+up, SwiGLU,
-down+residual) = 255 launches per 3-token call versus 423 before. For 16 tokens
-the four matmuls run 4 chunks each, so 21 per layer = 591 launches versus 1011
-before.
+Launch count: 9 per layer per chunk (255 per 3-token call, 591 per 16-token
+call), down from 423/1011. Measured gain: 3 tokens 827-837 ms -> 819-824 ms;
+17 tokens 3876 ms -> 3867-3871 ms (about 1-2%). Since launch gaps are only
+~5 ms total, a persistent megakernel is not a 10x lever; keep it low priority.
 
-Still to do:
+### P3: rewrite the GEMM inner loop for Fermi issue rates (main lever)
 
-- Persistent megakernel with a hand-rolled grid barrier for the whole forward
-  pass on the 2 SMs (target: 1 launch per call). This is the big remaining
-  launch-overhead win, but it is fragile if register/local usage changes
-  residency; implement after the per-layer fusions are verified.
-- Consider fusing attention + O projection or norm+projection only if measured
-  to win; do not fuse RMSNorm into matmul blindly.
-
-### P3: rewrite the GEMM inner loop for Fermi issue rates
+Current effective rates: 0.6 GB/s of weights and 1.7 GMAC/s for 3 tokens.
+Target 10x means ~6 GB/s while dotting and ~16 GMAC/s, or fewer weight bytes.
 
 - Row blocking: 2-4 output rows per lane so each block of activations loads
   once and feeds multiple rows. Keep registers under ~40/thread to preserve
   occupancy (32K regs/SM).
 - No per-block barriers or local staging in the K loop. If activations are
   staged, stage only a small chunk or read from global/L1 with row blocking.
+  (Keep the local buffer static if staging is used; see P2 regression note.)
 - Split-K for small-row matrices (k/v: 1024 rows) via a second partial-sum
   reduce, to raise resident warps from 16/SM toward 48/SM. Use local reduction
   with one barrier per launch.
@@ -262,15 +287,28 @@ Do not start until the GPU plan is measured.
 
 ## Implementation log
 
-- 2026-12-16: wrote this plan. Implemented P2 launch fusions and buffer reuse
-  in `src/ocl/backend_ocl.cpp` and `src/ocl/qemb.cl`: cached activation/token
+- 2026-12-16: wrote this plan. Implemented P2 launch fusions and buffer reuse in
+  `src/ocl/backend_ocl.cpp` and `src/ocl/qemb.cl`: cached activation/token
   buffers, combined QKV matrix, combined gate+up matrix with in-place SwiGLU,
-  fused QK-norm+RoPE, residual-add epilogue flag on the GEMMs, x row stride for
-  the combined buffers, and double-buffered local activation slots in the
-  multi-token kernels (one barrier per block). Local compile check passes.
-  `ubs` on the changed C++ file reports only the two known `= delete` false
-  positives (exit 1); `ubs` does not scan `.cl` files. SSH key access to
-  `jared@10.0.0.189` is set up; GPU run and accuracy check are still pending.
+  fused QK-norm+RoPE, residual-add epilogue flag on the GEMMs, and x row stride
+  for the combined buffers. A double-buffered local slot experiment was written
+  at the same time and reverted after testing (see below).
+- 2026-12-16: synced to `darksloth`, built, and verified the fused build on the
+  card (NVC1). Correctness vs CPU (`qemb`) at 2, 3, 5, 7, 9, 10, 16 and 17
+  tokens (t1, t2, t4 paths): fingerprints agree to <= 2e-6. Warm non-verbose
+  timings: 3 tokens 0.82 s (818.7 / 820.7 / 823.9 ms), 16 tokens 3.34 s
+  (3332.4 / 3341.6 ms), 17 tokens 3.87 s. CPU: 1.30 s, 6.84 s, 7.28 s. Verbose
+  profile (3 tokens): matmul 785.1 ms, attention 18.5 ms, qk_norm_rope 5.5 ms,
+  rmsnorm 4.2 ms, swiglu 2.3 ms, embed_q8 0.3 ms, l2norm 0.1 ms; launch gaps
+  ~5 ms. Pre-fusion build: 3 tokens 0.83 s, 17 tokens 3.87 s. The old
+  0.87 s / 2.13 s table was wrong at 16 tokens and was replaced.
+- 2026-12-16: regression found and fixed. Alternating two local activation slots
+  in the multi-token matmul (single barrier per block, runtime `xlo` local
+  offset) made matmul device time 785 -> 1562 ms (2x slower) with identical
+  outputs. Restoring the static single local buffer and two barriers returned it
+  to 785 ms. The old launch-gap estimate (0.45 s fixed per call) was wrong and
+  is removed; real matmul throughput (~0.6 GB/s effective weight rate) is the
+  whole wall.
 
 ## Sources
 

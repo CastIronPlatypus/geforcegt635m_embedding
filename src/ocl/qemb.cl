@@ -71,17 +71,15 @@ __kernel void matmul_q8_t1(__global const uchar *LO,
 
 // Two or more tokens: the activation block is the same for every row in the
 // work-group, so it is staged in local memory once per block and shared.
-// Two local slots are alternated, so one barrier per block is enough: the next
-// block writes the other slot while warps still read the current one.
 //
 // Accumulators are named registers, never an indexed array: a private array
 // with a runtime index is rejected by this driver's shader translator.
-#define ACC_1(SC) acc0 += dotblk_l(q0, q1, XL + xlo + 0 * 32) * (SC);
-#define ACC_2(SC) ACC_1(SC) acc1 += dotblk_l(q0, q1, XL + xlo + 1 * 32) * (SC);
-#define ACC_3(SC) ACC_2(SC) acc2 += dotblk_l(q0, q1, XL + xlo + 2 * 32) * (SC);
-#define ACC_4(SC) ACC_3(SC) acc3 += dotblk_l(q0, q1, XL + xlo + 3 * 32) * (SC);
+#define ACC_1(SC) acc0 += dotblk_l(q0, q1, XL + 0 * 32) * (SC);
+#define ACC_2(SC) ACC_1(SC) acc1 += dotblk_l(q0, q1, XL + 1 * 32) * (SC);
+#define ACC_3(SC) ACC_2(SC) acc2 += dotblk_l(q0, q1, XL + 2 * 32) * (SC);
+#define ACC_4(SC) ACC_3(SC) acc3 += dotblk_l(q0, q1, XL + 3 * 32) * (SC);
 
-#define STG(TOK) XL[xlo + (TOK) * 32 + lid] = \
+#define STG(TOK) XL[(TOK) * 32 + lid] = \
     x[(size_t)(tok_off + (TOK)) * x_stride + (size_t)(cb << 5) + lid];
 
 #define WR(TOK, ACC) y[(size_t)(tok_off + (TOK)) * rows + row] = \
@@ -103,12 +101,11 @@ __kernel void NAME(__global const uchar *LO,                                    
     const int gid = (int)get_global_id(0);                                               \
     const int row = gid < rows ? gid : rows - 1;                                         \
     const int lane = row & 31;                                                           \
-    __local float XL[NT * 64];                                                           \
+    __local float XL[NT * 32];                                                           \
     const size_t wb = ((size_t)(row >> 5) * nblk) * 512 + (size_t)lane * 16;             \
     const size_t so = ((size_t)(row >> 5) * nblk) * 32 + (size_t)lane;                   \
     float4 acc0 = (float4)0, acc1 = (float4)0, acc2 = (float4)0, acc3 = (float4)0;        \
     for (int cb = 0; cb < nblk; ++cb) {                                                  \
-        const int xlo = (cb & 1) * NT * 32;                                              \
         if (lid < 32) { STGSTMT }                                                        \
         barrier(CLK_LOCAL_MEM_FENCE);                                                    \
         const size_t o = wb + (size_t)cb * 512;                                          \
@@ -116,6 +113,7 @@ __kernel void NAME(__global const uchar *LO,                                    
         const char16 q1 = as_char16(vload16(0, HI + o));                                 \
         const float sc = ST[so + (size_t)cb * 32];                                       \
         ACCSTMT                                                                          \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                    \
     }                                                                                    \
     if (gid < rows) { WSTMT }                                                            \
 }

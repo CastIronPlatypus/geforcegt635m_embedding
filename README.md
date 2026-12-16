@@ -44,39 +44,51 @@ targets that, so this repo implements the model directly.
    Token batches keep one accumulator per token, so one sweep of the weights
    serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides the
    four-slot kernel with a slack token, because this driver's shader translator
-   rejects the three-accumulator shape outright). The multi-token kernels
-   alternate two local activation slots so one barrier per weight block is
-   enough; prefetching the next weight block measured 2x slower and is not used.
+   rejects the three-accumulator shape outright). The multi-token kernels stage
+   each 32-value activation block in a fixed local buffer with two barriers per
+   block. Alternating two local slots to drop a barrier measured 2x slower on
+   the card, so it was reverted. Prefetching the next weight block also
+   measured 2x slower and is not used.
 
-   To cut launch overhead, Q, K and V weights are packed into one 4096-row
-   matrix and run as one matmul; gate and up are packed into one 6144-row matrix
-   and SwiGLU writes its result in place to the gate half; the residual add is
-   folded into the O and down projection epilogues; QK RMSNorm and RoPE run in
-   one kernel; activation buffers are cached across calls. Each layer now runs
-   9 kernels instead of 15.
+   Q, K and V weights are packed into one 4096-row matrix and run as one
+   matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
+   its result in place to the gate half; the residual add is folded into the O
+   and down projection epilogues; QK RMSNorm and RoPE run in one kernel;
+   activation buffers are cached across calls. Each layer now runs 9 kernels
+   instead of 15. Measured gain from this pass is small (~1-2%): the matmuls
+   are ~95% of GPU time, and all launch gaps together are only a few ms.
 
-   Verified on the GT 635M (rusticl device `NVC1`): output matches the HF Q8
-   reference and the CPU path at 1, 2, 3, 4, 5 and 15 tokens — every kernel
-   path — agreeing to 1e-6 with last-digit rounding differences only.
-3. **Measure** — warm runs on `darksloth` with `RUSTICL_ENABLE=nouveau`:
+   The CPU path was verified against HuggingFace `transformers` Q8_0 to 1e-6.
+   The fused GPU path was verified on the GT 635M (rusticl device `NVC1`)
+   against the CPU path at 2, 3, 5, 7, 9, 10, 16 and 17 tokens (every matmul
+   path: t1, t2 and t4). Fingerprints agree to 2e-6 with last-digit rounding
+   differences only.
+3. **Measure** — warm non-verbose runs on `darksloth` with
+   `RUSTICL_ENABLE=nouveau`:
 
-   | input | GPU forward | GPU per call | CPU reference |
-   |---|---|---|---|
-   | "hello world" (3 tokens) | 0.87 s | 1.82 s | 1.34 s |
-   | 16-token sentence | 2.13 s | 3.08 s | 6.01 s |
+   | input | GPU forward (warm) | CPU reference |
+   |---|---|---|
+   | "hello world" (3 tokens) | 0.82 s | 1.30 s |
+   | 16-token input | 3.34 s | 6.84 s |
 
-   "Per call" adds the one-time weight repack (0.94 s, at load). The same
-   process can embed many texts, so that cost is paid once. Three repeated runs
-   varied by under 3%.
+   Three warm runs: 3 tokens 818.7, 820.7, 823.9 ms; 16 tokens 3332.4,
+   3341.6 ms. 17 tokens: 3.87 s GPU, 7.28 s CPU. The first call in a process
+   also pays the one-time load: program build ~30 ms plus weight repack/upload
+   ~1.0 s. Two repeated runs differ by under 0.3%.
+
+   The earlier 0.87 s / 2.13 s table could not be reproduced. A pre-fusion
+   build measured 0.83 s (3 tokens) and 3.87 s (17 tokens); the fused build
+   measured 0.82 s and 3.87 s.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
-   495 MB in the tiled layout. Measured ceilings: ~16 GB/s for a pure stream,
-   ~31 GMAC/s for arithmetic from registers, but ~0.9 GB/s for any kernel that
-   has to dot the streamed weights — 96 resident warps cannot hide this part's
-   memory latency once each iteration both loads and computes. `GPU_PLAN.md`
-   records the research, the launch-overhead analysis, and the staged plan for
-   reaching 10x on the GPU alone. The table above predates the launch-fusion
-   pass.
+   495 MB in the tiled layout. On the 3-token call, matmul kernels take 785 ms
+   and all other kernels ~31 ms of the 821 ms warm time; launch gaps are only
+   ~5 ms. Effective weight rate is ~0.6 GB/s. Measured ceilings: ~16 GB/s for a
+   pure stream, ~31 GMAC/s for arithmetic from registers, but ~0.9 GB/s for a
+   kernel that has to dot the streamed weights — 96 resident warps cannot hide
+   this part's memory latency once each iteration both loads and computes.
+   `GPU_PLAN.md` records the research, the stage profile, and the staged plan
+   for reaching 10x on the GPU alone.
 
 ## Model facts
 
