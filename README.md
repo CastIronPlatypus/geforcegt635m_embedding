@@ -69,11 +69,11 @@ targets that, so this repo implements the model directly.
 
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
-   | "hello world" (3 tokens) | 0.24 s | 1.30 s |
-   | 16-token input | 0.97 s | 6.84 s |
+   | "hello world" (3 tokens) | 0.22 s | 1.30 s |
+   | 16-token input | 0.93 s | 6.84 s |
 
-   Warm timings: 3 tokens 237.2 ms; 16 tokens 973.0 ms; 17 tokens 1140.5 ms;
-   1 token 164.3 ms; 2 tokens 175.2 ms. The first call
+   Warm timings: 3 tokens 222.8-224.9 ms; 16 tokens 926.8 ms; 17 tokens
+   1069.2 ms; 1 token 149.1 ms; 2 tokens 163.7 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 

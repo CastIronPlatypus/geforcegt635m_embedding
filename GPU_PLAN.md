@@ -10,11 +10,11 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, chunk kernel + all-warp staging + chunk t1):
-  1 token 164.3 ms; 2 tokens 175.2 ms; 3 tokens 237.2 ms; 16 tokens 973.0 ms;
-  17 tokens 1140.5 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
-  before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 3.4x
-  faster).
+- Best warm timings (non-verbose, chunk kernels + all-warp staging + split
+  LO/HI scopes): 1 token 149.1 ms; 2 tokens 163.7 ms; 3 tokens 222.8-224.9 ms;
+  16 tokens 926.8 ms; 17 tokens 1069.2 ms. CPU: 1.30 s (3 tokens), 6.84 s
+  (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
+  3337 ms (now 3.7x faster).
 - Correctness: matches CPU at 1, 2, 3, 16 and 17 tokens within 1e-6
   (fingerprints: -0.117136, 0.419835, 0.045632, 0.041174, 0.066217; 1-token
   last digit moved -0.117137 -> -0.117136 from the new accumulation order,
@@ -24,11 +24,10 @@ on the Fermi card, with no CPU compute engine.
   activation reads and register-limited occupancy remain the largest part.
   Weight stream itself is near bandwidth floor (~55 ms per sweep).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) lower-register all-warp variants (LO/HI scopes, weight scale folding) to
-  raise occupancy from 16 to 20 warps/SM; (3) corrected 2-row kernel for
-  large-row matrices once occupancy is fixed; (4) 8-token chunks to cut weight
-  sweeps at 16 tokens; (5) 4-bit weights if bandwidth stays the wall. See
-  Experiment log and bead qsx.
+  (2) local-size variants with the new low-register kernel; (3) 8-token chunks
+  to cut weight sweeps for 16-token inputs; (4) attention / non-matmul profile
+  at 16 tokens; (5) 4-bit weights if bandwidth stays the wall. See Experiment
+  log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -525,6 +524,29 @@ Next: test all-warp variants with LO/HI weight scopes and weight-scale folding
 to lower registers and raise occupancy (current all-warp R1 wg=608, 16 warps/SM;
 nolds wg=672, 20 warps/SM). Then fix the 2-row prototype scales and test it on
 large-row matrices.
+
+LO/HI weight scopes (low-register all-warp variants, qbench):
+
+- `gemm_t4_chunk_aw_split`: put the LO load + chunks 0-3 and the HI load +
+  chunks 4-7 in separate scopes so only one `char16` is live at a time. Max
+  work-group size rose 608 -> 896 threads. Big 25.99 -> 23.65 ms (2.99 GB/s,
+  10.64 GMAC/s); gu 3.19 -> 3.03; qkv 2.59 -> 2.19; down 1.97 -> 2.02;
+  o 1.54 -> 1.53. Win on large-row matrices, neutral on 1024-row matrices.
+- `gemm_t4_chunk_aw_scale` (weight scaling instead of block temp sums): also
+  wg=896, but slightly slower than split on gu/qkv/big (24.31 ms big).
+- Corrected 2-row kernel (`gemm_t4_chunk_r2s_awfix`, separate scA/scB scales,
+  all-warp staging, LO/HI scopes): qkv 2.10 vs 2.19 and big 23.86 vs 23.65,
+  but down 2.59 vs 2.02 and o 1.99 vs 1.53 (too few warps for 1024-row
+  matrices); wg still 544. Not adopting.
+
+Applied the separate LO/HI scopes to `matmul_q8_t1/t2/t4` in
+`src/ocl/qemb.cl`. Verified on card vs CPU: fingerprints unchanged within 1e-6
+(-0.117136, 0.419835, 0.045632, 0.041174, 0.066217). Warm timings: 1 token
+164.3 -> 149.1 ms; 2 tokens 175.2 -> 163.7 ms; 3 tokens 237.2 -> 222.8-224.9
+ms; 16 tokens 973.0 -> 926.8 ms; 17 tokens 1140.5 -> 1069.2 ms.
+
+Next: test local sizes with the lower-register kernel and an 8-token chunk
+kernel (to halve weight sweeps on 16-token inputs).
 
 ## Sources
 

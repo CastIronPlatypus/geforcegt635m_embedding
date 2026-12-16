@@ -71,18 +71,22 @@ __kernel void matmul_q8_t1(__global const uint4 *LO,
     float acc = 0.0f;
     for (int cb = 0; cb < nblk; ++cb) {
         const int o = wb + cb * 32;
-        const char16 q0 = as_char16(LO[o]);
-        const char16 q1 = as_char16(HI[o]);
         const float sc = ST[wb + cb * 32];
         float s = 0.0f;
-        CHUNK1(q0.s0, q0.s1, q0.s2, q0.s3, 0);
-        CHUNK1(q0.s4, q0.s5, q0.s6, q0.s7, 1);
-        CHUNK1(q0.s8, q0.s9, q0.sa, q0.sb, 2);
-        CHUNK1(q0.sc, q0.sd, q0.se, q0.sf, 3);
-        CHUNK1(q1.s0, q1.s1, q1.s2, q1.s3, 4);
-        CHUNK1(q1.s4, q1.s5, q1.s6, q1.s7, 5);
-        CHUNK1(q1.s8, q1.s9, q1.sa, q1.sb, 6);
-        CHUNK1(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        {
+            const char16 q0 = as_char16(LO[o]);
+            CHUNK1(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+            CHUNK1(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+            CHUNK1(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+            CHUNK1(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        }
+        {
+            const char16 q1 = as_char16(HI[o]);
+            CHUNK1(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+            CHUNK1(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+            CHUNK1(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+            CHUNK1(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        }
         acc = fma(s, sc, acc);
     }
     const size_t yi = (size_t)tok_off * rows + gid;
@@ -145,18 +149,22 @@ __kernel void matmul_q8_t2(__global const uint4 *LO,
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
-        const char16 q0 = as_char16(LO[o]);
-        const char16 q1 = as_char16(HI[o]);
         const float sc = ST[so + cb * 32];
         float s0 = 0.0f, s1 = 0.0f;
-        CHUNK2(q0.s0, q0.s1, q0.s2, q0.s3, 0);
-        CHUNK2(q0.s4, q0.s5, q0.s6, q0.s7, 1);
-        CHUNK2(q0.s8, q0.s9, q0.sa, q0.sb, 2);
-        CHUNK2(q0.sc, q0.sd, q0.se, q0.sf, 3);
-        CHUNK2(q1.s0, q1.s1, q1.s2, q1.s3, 4);
-        CHUNK2(q1.s4, q1.s5, q1.s6, q1.s7, 5);
-        CHUNK2(q1.s8, q1.s9, q1.sa, q1.sb, 6);
-        CHUNK2(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        {
+            const char16 q0 = as_char16(LO[o]);
+            CHUNK2(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+            CHUNK2(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+            CHUNK2(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+            CHUNK2(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        }
+        {
+            const char16 q1 = as_char16(HI[o]);
+            CHUNK2(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+            CHUNK2(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+            CHUNK2(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+            CHUNK2(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        }
         acc0 = fma(s0, sc, acc0);
         acc1 = fma(s1, sc, acc1);
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -196,18 +204,22 @@ __kernel void matmul_q8_t4(__global const uint4 *LO,
         XLS[tok * 32 + jj] = x[xb];
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
-        const char16 q0 = as_char16(LO[o]);
-        const char16 q1 = as_char16(HI[o]);
         const float sc = ST[so + cb * 32];
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        CHUNK4(q0.s0, q0.s1, q0.s2, q0.s3, 0);
-        CHUNK4(q0.s4, q0.s5, q0.s6, q0.s7, 1);
-        CHUNK4(q0.s8, q0.s9, q0.sa, q0.sb, 2);
-        CHUNK4(q0.sc, q0.sd, q0.se, q0.sf, 3);
-        CHUNK4(q1.s0, q1.s1, q1.s2, q1.s3, 4);
-        CHUNK4(q1.s4, q1.s5, q1.s6, q1.s7, 5);
-        CHUNK4(q1.s8, q1.s9, q1.sa, q1.sb, 6);
-        CHUNK4(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        {
+            const char16 q0 = as_char16(LO[o]);
+            CHUNK4(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+            CHUNK4(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+            CHUNK4(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+            CHUNK4(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        }
+        {
+            const char16 q1 = as_char16(HI[o]);
+            CHUNK4(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+            CHUNK4(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+            CHUNK4(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+            CHUNK4(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        }
         acc0 = fma(s0, sc, acc0);
         acc1 = fma(s1, sc, acc1);
         acc2 = fma(s2, sc, acc2);
