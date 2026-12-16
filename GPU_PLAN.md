@@ -16,8 +16,64 @@ on the Fermi card, with no CPU compute engine.
   user. Main wall: matmul throughput at ~0.6 GB/s effective weight rate
   (785 ms of the 821 ms 3-token call).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) microbenchmark ladder + NIR dump for the matmul kernel (bead evc);
-  (3) row-blocked, split-K, lower-barrier Q8 GEMM rewrite (bead qsx).
+  (2) microbenchmark ladder + NIR dump done, see Experiment log;
+  (3) rewrite the Q8 GEMM with aligned `uint4`/`float4` vector loads, then
+  measure other ideas (bead qsx).
+
+## Experiment log (2026-12-16, ongoing)
+
+Standalone microbenchmark lives in `/tmp/qemb-exp/` on the Mac and the laptop
+(not in git). Device reports 2 SMs, max_clock 512 MHz (but FMA probe reaches
+~78 GMAC/s, matching ~0.81 GHz x 96 lanes; treat the reported clock as wrong).
+
+Measured ceilings on the card:
+
+- `fma_peak`: ~78 GMAC/s.
+- Linear 64 MB stream: ~9.0 GB/s.
+- Same tiled-weight stream pattern (LO+HI+SCALE) on 70 MB: ~9.8 GB/s.
+- Current `gemm_t4_local` (uint8 vload + scalar local): 0.62 GB/s weights,
+  2.2 GMAC/s at large size. On model shapes: 0.54-0.58 GB/s.
+
+What did NOT help:
+
+- Scalar magic-number int8->float conversion: 5% slower than I2F.
+- `float2` local loads: ~2% faster only.
+- Persistent/const activation pointer (`__constant`): 3-4x slower.
+- Removing barriers (`gemm_t4_nobar`): only ~10% faster.
+- Local size 32: ~25% slower; local 64 was ~2% faster than 128; 256/512 worse.
+- Row blocking with 2 rows/lane (T1R2, T2R2), even with vector loads: 2-3x
+  slower than the 1-row versions. Cause not proven; suspect register pressure
+  or scheduling. Do not retry until NIR/occupancy can explain it.
+- Global activation reads per lane (`gemm_t4_global`): 4x slower.
+- Earlier dynamic double-buffer local slots: 2x slower (already reverted).
+
+Key finding from NIR (`RUSTICL_DEBUG=nir`, cache disabled):
+
+- `vload16` on `uchar*` gives 16 separate 8-bit global loads, not one 128-bit
+  load. The model's matmul kernels therefore issue 32 byte loads per 32-weight
+  block per lane.
+- `vload4` on local `float*` gives 4 separate 32-bit shared loads; the t4
+  kernel issues 128 scalar `load_shared` per block per lane.
+- Pointer dereference with an aligned vector type fixes this:
+  `uint4` / `float4` loads become one `32x4` (128-bit) load. A direct
+  `uchar16*` cast becomes `8x16` but still runs slowly (~half the speed of
+  uint4), so use `uint4` plus `as_char16`.
+- Confirmed with probe kernel: `uint4`/`float4` deref ~6.2 GB/s, `uchar16`
+  vload ~2.2 GB/s, `uchar16` deref ~4.3 GB/s.
+
+Vector-load GEMM prototypes (same math, uint4 weight loads, float4 shared
+reads, float4 global reads for t1):
+
+| kernel | gu 6144x1024 old -> new | big 61440x1024 old -> new |
+|---|---|---|
+| t1 | 6.63 -> 3.11 ms | 55.5 -> 20.8 ms |
+| t2 | 8.54 -> 4.91 ms | 76.9 -> 39.0 ms |
+| t4 | 13.0 -> 8.22 ms (L64 8.02) | 114.6 -> 72.7 ms (L64 70.0) |
+
+Still ~2-3x slower than the pure weight stream, so more work remains. Next:
+apply vector loads to `src/ocl/qemb.cl`, verify correctness and timings on the
+card, then inspect NIR again and test remaining ideas (activation-load cost,
+split-K for 1024-row matrices, larger token chunks, weight-layout tweaks).
 
 ## Host access
 
