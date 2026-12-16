@@ -75,6 +75,25 @@ apply vector loads to `src/ocl/qemb.cl`, verify correctness and timings on the
 card, then inspect NIR again and test remaining ideas (activation-load cost,
 split-K for 1024-row matrices, larger token chunks, weight-layout tweaks).
 
+Applied aligned `uint4`/`float4` loads to `src/ocl/qemb.cl` (commit after
+4389eb7). Correctness on card vs CPU: fingerprints match for 1, 2, 3, 16 and 17
+tokens (last digit). Warm non-verbose timings (second call in the process, so
+one-time Engine load ~1.0 s is excluded):
+
+| input | before vector loads | after vector loads |
+|---|---|---|
+| 1 token | 545 ms | 197 ms |
+| 2 tokens | 635 ms | 365 ms |
+| 3 tokens | 821 ms | 555 ms (554.6, 554.6, 556.3, 558.7) |
+| 4 tokens | - | 559 ms |
+| 16 tokens | 3337 ms | 2240 ms |
+| 17 tokens | 3871 ms | ~2420 ms (first call 3479 incl. load) |
+
+Note: the first call in a process includes Engine creation (pack+upload ~1.0 s),
+so use the second call in the same process for warm timing. Verbose stage
+profile (3 tokens): matmul 514.6 ms, attention 18.7, qk_norm_rope 5.4, rmsnorm
+4.5, swiglu 2.2, embed 0.3, l2 0.1. Matmuls are still ~94% of time.
+
 ## Host access
 
 - LAN address of the laptop (hostname `darksloth`): **`10.0.0.189`**, user
