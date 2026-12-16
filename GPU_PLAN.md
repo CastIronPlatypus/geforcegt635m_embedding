@@ -10,21 +10,22 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, chunk kernel integrated): 1 token 196.5 ms;
-  2 tokens 191.1 ms; 3 tokens 290.7 ms; 16 tokens 1195.3 ms; 17 tokens
-  1387.0 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline before
-  vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 2.8x faster).
-- Correctness: chunk kernel matches CPU at 1, 2, 3, 16 and 17 tokens within
-  1e-6 (fingerprints: -0.117137, 0.419835, 0.045632, 0.041174, 0.066217).
+- Best warm timings (non-verbose, chunk kernel + all-warp staging): 1 token
+  196.9 ms; 2 tokens 175.3 ms; 3 tokens 236.8/237.1/237.2 ms; 16 tokens
+  976.2 ms; 17 tokens 1172.9 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens).
+  Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms
+  (now 3.4x faster).
+- Correctness: matches CPU at 1, 2, 3, 16 and 17 tokens within 1e-6
+  (fingerprints: -0.117137, 0.419835, 0.045632, 0.041174, 0.066217).
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~253 ms of the 291 ms 3-token call; its
-  shared activation loads cost ~2/3 of kernel time. Weight stream itself is
-  near bandwidth floor.
+  user. Main wall: matmul is still ~199 ms of the 237 ms 3-token call; shared
+  activation reads and staging/barriers remain the largest part. Weight stream
+  itself is near bandwidth floor.
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) row-blocked chunk kernel with low register pressure (R2T4, weight-scale
-  folding, LO/HI split) to halve shared activation reads; (3) t1 path chunk
-  conversion; (4) any further shared-load/occupancy tuning. See Experiment
-  log and bead qsx.
+  (2) static double buffer (one barrier per block); (3) chunked t1 kernel
+  (1-token path and 17-token tail); (4) corrected 2-row kernel for large-row
+  matrices (prototype had a scale bug; fix and check occupancy); (5) any further
+  shared-load/occupancy tuning. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -448,6 +449,55 @@ forward lines show extra sync gaps.)
 
 Next: test low-register row blocking (2 rows/lane) with weight-scale folding
 and separate LO/HI weight processing to halve shared activation reads.
+
+Shared-load probe and staging/row-block ablation (all in `/tmp/qemb-exp/qbench.cl`):
+
+- Local-load probe (4 independent accumulators, volatile loads):
+  vec4-uniform 8.13 ns/warp-load (32 floats per iteration), scalar-uniform
+  2.01 ns/warp-load (same 32 floats), scalar-stride4 4.05, scalar-conflict-free
+  4.05, vec4-distinct 12.16. Uniform scalar loads are not faster per value than
+  uniform float4; shared cost tracks the number of floats each lane requests.
+- Isolation on big 61440x1024 (4 tokens):
+  - `gemm_t4_chunk` baseline: 31.53 ms.
+  - `gemm_t4_chunk_nolds` (constant p, no staging/barriers): 10.36 ms
+    (6.85 GB/s, 24.4 GMAC/s) - close to the 8.0 ms stream.
+  - `gemm_t4_chunk_ldsonly` (32 LDS.128 per block, no per-block staging or
+    barriers): 23.08 ms.
+  - `gemm_t4_chunk_stageonly` (staging global loads, local stores, two barriers,
+    only 4 scalar LDS per block): 11.39 ms (wg=1024).
+  So shared vector reads add ~12.7 ms above the no-shared baseline; per-block
+  staging + two barriers add ~8.5 ms; together ~21 ms of 31.5 ms.
+- All-warp staging (128 threads: each warp loads one token's 32 floats, one
+  float per thread, instead of warp 0 doing four loads per thread):
+  big 31.30 -> 25.89 ms; gu 4.17 -> 3.46; qkv 3.49 -> 2.98; down 2.84 -> 2.41;
+  o 2.33 -> 1.81. Clear win on every shape. Applied to `matmul_q8_t2/t4` in
+  `src/ocl/qemb.cl` (t2 uses local size 64 threads for its two tokens).
+- Two-rows-per-lane with weight-scale folding (`gemm_t4_chunk_r2s`):
+  old staging big 27.00 ms, gu 3.70, qkv 2.32, down 2.97, o 2.57; with all-warp
+  staging big 23.68, gu 3.41, qkv 2.57, down 3.09, o 2.15. Only ~3-6% overall
+  better on large matrices, worse on 1024-row matrices (too few warps).
+  `r2s_nolds` (corrected to do all 4 tokens x 2 rows) is 17.41 ms vs R1 nolds
+  10.36 ms, and WG size drops 672 -> 576 (likely one fewer resident group per
+  SM, hurting global-load latency hiding); this cancels the halved shared reads.
+  NOTE: that prototype has a bug - it uses row0's scale for both rows; fix to
+  load separate sc for row1 before any use in the model.
+- Transposed weight layout for row pairs (`gemm_t4_chunk_r2t_u`, 32-bit loads):
+  raises WG back to 672 but the extra global load instructions make it slower
+  (big 29.32 ms; down/o much worse). Not adopting.
+- Local size 64 was slightly better for R2 on big (26.52 vs 27.00) but worse on
+  gu/down/o; not a win.
+
+All-warp staging integrated into `src/ocl/qemb.cl` (`matmul_q8_t2/t4`).
+Verified on card vs CPU: fingerprints unchanged (-0.117137, 0.419835, 0.045632,
+0.041174, 0.066217 all within 1e-6). Warm non-verbose timings: 3 tokens
+236.8/237.1/237.2 ms (from 291 ms); 16 tokens 976.2 ms (from 1195 ms);
+17 tokens 1172.9 ms; 1 token 196.9 ms; 2 tokens 175.3 ms. Verbose stage profile
+(3 tokens): matmul 198.7/199.0 ms, attention 18.3/18.6, qk_norm_rope 5.6/5.8,
+rmsnorm 3.8/3.9, swiglu 2.1, embed_q8 0.2/0.3, l2norm 0.1/0.2.
+
+Next: prototype static double buffer (one barrier per block instead of two)
+and chunked t1 (global float4 or local-staged), then test corrected 2-row
+kernel on large-row matrices.
 
 ## Sources
 

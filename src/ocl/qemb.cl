@@ -119,10 +119,12 @@ __kernel void matmul_q8_t2(__global const uint4 *LO,
     const int so = wb;
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int cb = 0; cb < nblk; ++cb) {
-        if (lid < 32) {
-            const size_t xb = (size_t)tok_off * x_stride + (size_t)(cb << 5) + lid;
-            XLS[lid] = x[xb];
-            XLS[32 + lid] = x[xb + x_stride];
+        if (lid < 64) {
+            const int tok = lid >> 5;
+            const int jj = lid & 31;
+            const size_t xb = (size_t)(tok_off + tok) * x_stride
+                            + (size_t)(cb << 5) + jj;
+            XLS[tok * 32 + jj] = x[xb];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
@@ -170,13 +172,11 @@ __kernel void matmul_q8_t4(__global const uint4 *LO,
     const int so = wb;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (int cb = 0; cb < nblk; ++cb) {
-        if (lid < 32) {
-            const size_t xb = (size_t)tok_off * x_stride + (size_t)(cb << 5) + lid;
-            XLS[lid] = x[xb];
-            XLS[32 + lid] = x[xb + x_stride];
-            XLS[64 + lid] = x[xb + 2 * x_stride];
-            XLS[96 + lid] = x[xb + 3 * x_stride];
-        }
+        const int tok = lid >> 5;
+        const int jj = lid & 31;
+        const size_t xb = (size_t)(tok_off + tok) * x_stride
+                        + (size_t)(cb << 5) + jj;
+        XLS[tok * 32 + jj] = x[xb];
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
         const char16 q0 = as_char16(LO[o]);

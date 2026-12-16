@@ -46,10 +46,10 @@ targets that, so this repo implements the model directly.
    the four-slot kernel with a slack token, because this driver's shader
    translator rejects the three-accumulator shape outright). The t2/t4
    kernels walk one 4-weight chunk at a time and stage each 32-value activation
-   block in a fixed local buffer with two barriers per block. Alternating two
-   local slots to drop a barrier measured 2x slower on the card, so it was
-   reverted. Prefetching the next weight block also measured 2x slower and is
-   not used.
+   block in a fixed local buffer with two barriers per block. All four warps
+   stage the block (one token per warp) in parallel. Alternating two local slots
+   with a runtime offset measured 2x slower on the card, so it was reverted.
+   Prefetching the next weight block also measured 2x slower and is not used.
 
    Q, K and V weights are packed into one 4096-row matrix and run as one
    matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
@@ -69,21 +69,21 @@ targets that, so this repo implements the model directly.
 
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
-   | "hello world" (3 tokens) | 0.29 s | 1.30 s |
-   | 16-token input | 1.20 s | 6.84 s |
+   | "hello world" (3 tokens) | 0.24 s | 1.30 s |
+   | 16-token input | 0.98 s | 6.84 s |
 
-   Three warm runs: 3 tokens 291.0, 290.4, 290.7 ms; 16 tokens 1195.3 ms;
-   17 tokens 1387.0 ms (1 token 196.5 ms, 2 tokens 191.1 ms). The first call
+   Three warm runs: 3 tokens 236.8, 237.1, 237.2 ms; 16 tokens 976.2 ms;
+   17 tokens 1172.9 ms (1 token 196.9 ms, 2 tokens 175.3 ms). The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
-   495 MB in the tiled layout. On the 3-token call, matmul kernels take ~253 ms
-   and all other kernels ~32 ms of the 291 ms warm time; launch gaps are hidden
+   495 MB in the tiled layout. On the 3-token call, matmul kernels take ~199 ms
+   and all other kernels ~31 ms of the 237 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
-   ~78 GMAC/s for arithmetic, and the shared activation path is about two
-   thirds of current kernel time. `GPU_PLAN.md` records the research, the
+   ~78 GMAC/s for arithmetic, and shared activation reads plus staging still
+   cost most of the matmul time. `GPU_PLAN.md` records the research, the
    stage profile, and the staged plan for reaching 10x on the GPU alone.
 
 ## Model facts
