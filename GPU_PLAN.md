@@ -94,6 +94,31 @@ so use the second call in the same process for warm timing. Verbose stage
 profile (3 tokens): matmul 514.6 ms, attention 18.7, qk_norm_rope 5.4, rmsnorm
 4.5, swiglu 2.2, embed 0.3, l2 0.1. Matmuls are still ~94% of time.
 
+Chunk-ordered prototype (`gemm_t4_chunk`): process one 4-weight chunk at a time
+so only 4 converted weights are live, keep 4 scalar per-token accumulators and
+4 temporary block sums, use `fma()` chains, and use 32-bit indices. NIR is clean
+(2x 128-bit weight loads, 32x `LDS.128`, 32 `i2f32`, 132 `ffma`, 8 unpack).
+Prototype timings:
+
+- gu 6144x1024: 8.28 -> 4.25 ms (1.67 GB/s, 5.9 GMAC/s)
+- qkv 4096x1024: 6.00 -> 3.21 ms
+- down 1024x3072: 4.69 -> 2.39 ms
+- o 1024x2048: 1.79 ms
+- big 61440x1024: 72.8 -> 31.6 ms (2.24 GB/s, 7.95 GMAC/s)
+
+Negative results from this round:
+
+- Split-K over the 4 warps of a work group (more parallelism for 1024-row
+  matrices): worse for gu/qkv/down (5.42 vs 4.18 ms, 3.04 vs 2.89 ms) and only
+  o improved slightly (2.08 vs 2.27 ms). Not adopting.
+- Chunk kernel with 2 rows per lane to halve shared loads: still slower
+  (gu 6.29 vs 4.25 ms; big 52.8 vs 31.6 ms), likely register pressure.
+- Chunk kernel local size 128 is best; 64/256 slower.
+
+Next: ablate the shared activation loads (no-load, global-float4, float2
+variants) to see the remaining bottleneck, then integrate the chunk kernel into
+`src/ocl/qemb.cl` and re-verify.
+
 ## Host access
 
 - LAN address of the laptop (hostname `darksloth`): **`10.0.0.189`**, user
