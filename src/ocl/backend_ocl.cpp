@@ -651,8 +651,9 @@ struct Engine {
             check(clSetKernelArg(k_attn, 9, scores_mem, nullptr), "arg attn scores");
             check(clSetKernelArg(k_attn, 10, static_cast<size_t>(D) * sizeof(float), nullptr),
                   "arg attn red");
-            run(k_attn, static_cast<size_t>(n) * H * static_cast<size_t>(D),
-                static_cast<size_t>(D), "attention");
+            const size_t attn_local = static_cast<size_t>(D / 4);
+            run(k_attn, static_cast<size_t>(n) * H * attn_local,
+                attn_local, "attention");
 
             // Output projection with the residual add in its epilogue.
             matmul_tokens(L.o, attn, x, QD, 1);

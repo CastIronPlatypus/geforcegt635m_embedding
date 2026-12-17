@@ -349,9 +349,10 @@ __kernel void qk_norm_rope(__global float *qkv,
     }
 }
 
-// Causal attention for one (token, head). Local size must equal D.
-// Reads Q, K and V from the combined per-token qkv slice and writes a
-// contiguous [n][H][D] output buffer.
+// Causal attention for one (token, head). Local size is D/4: each lane owns a
+// float4 of the head dimension, QK dot products reduce across the lanes, and
+// the value accumulation is also float4 per lane. All Q/K/V and output slices
+// are 16-byte aligned for the model's D=128.
 __kernel void attention(__global const float *qkv,
                         __global float *out,
                         int n,
@@ -368,17 +369,27 @@ __kernel void attention(__global const float *qkv,
     const int hh = g - i * H;
     const int kvh = hh / (H / HK);
     const int lid = (int)get_local_id(0);
-    __global const float *qi = qkv + (size_t)i * token_stride + (size_t)hh * D;
-    __global const float *kb = qkv + k_off;
-    __global const float *vb = qkv + v_off;
+    const int ls = (int)get_local_size(0);
+    __global const float4 *q4 =
+        (const __global float4 *)(qkv + (size_t)i * token_stride + (size_t)hh * D);
+    const float4 q = q4[lid];
+    const float scale = rsqrt((float)D);
 
-    for (int j = lid; j <= i; j += D) {
-        __global const float *kj = kb + (size_t)j * token_stride + (size_t)kvh * D;
-        float acc = 0.0f;
-        for (int d = 0; d < D; ++d) acc += qi[d] * kj[d];
-        scores[j] = acc * rsqrt((float)D);
+    for (int j = 0; j <= i; ++j) {
+        __global const float *kj = qkv + k_off + (size_t)j * token_stride
+                                + (size_t)kvh * D;
+        const __global float4 *k4 = (const __global float4 *)kj;
+        const float4 kv = k4[lid];
+        float s = q.x * kv.x + q.y * kv.y + q.z * kv.z + q.w * kv.w;
+        red[lid] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = ls >> 1; off > 0; off >>= 1) {
+            if (lid < off) red[lid] += red[lid + off];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) scores[j] = red[0] * scale;
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
 
     if (lid == 0) {
         float mx = -1e30f;
@@ -389,19 +400,26 @@ __kernel void attention(__global const float *qkv,
             scores[j] = e;
             sum += e;
         }
-        red[0] = mx;
-        red[1] = sum;
+        const float inv = 1.0f / sum;
+        for (int j = 0; j <= i; ++j) scores[j] *= inv;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const float sum = red[1];
-    if (lid < D) {
-        float acc = 0.0f;
-        for (int j = 0; j <= i; ++j) {
-            acc += (scores[j] / sum) * vb[(size_t)j * token_stride + (size_t)kvh * D + lid];
-        }
-        out[((size_t)i * H + hh) * D + lid] = acc;
+    float4 acc = (float4)0;
+    for (int j = 0; j <= i; ++j) {
+        __global const float *vj = qkv + v_off + (size_t)j * token_stride
+                                + (size_t)kvh * D;
+        const __global float4 *v4 = (const __global float4 *)vj;
+        const float4 vv = v4[lid];
+        const float w = scores[j];
+        acc.x = fma(vv.x, w, acc.x);
+        acc.y = fma(vv.y, w, acc.y);
+        acc.z = fma(vv.z, w, acc.z);
+        acc.w = fma(vv.w, w, acc.w);
     }
+    __global float4 *o4 =
+        (__global float4 *)(out + ((size_t)i * H + hh) * D);
+    o4[lid] = acc;
 }
 
 // gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.

@@ -10,24 +10,23 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, chunk kernels + all-warp staging + split
-  LO/HI scopes): 1 token 149.1 ms; 2 tokens 163.7 ms; 3 tokens 222.8-224.9 ms;
-  16 tokens 926.8 ms; 17 tokens 1069.2 ms. CPU: 1.30 s (3 tokens), 6.84 s
-  (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
-  3337 ms (now 3.7x faster).
+- Best warm timings (non-verbose, split LO/HI scopes + fast attention):
+  1 token 140.5 ms; 3 tokens 208.4-209.2 ms; 16 tokens 836.4 ms; 17 tokens
+  969.6 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline before
+  vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 3.9x faster at
+  3 tokens, 4.0x at 16 tokens).
 - Correctness: matches CPU at 1, 2, 3, 16 and 17 tokens within 1e-6
-  (fingerprints: -0.117136, 0.419835, 0.045632, 0.041174, 0.066217; 1-token
-  last digit moved -0.117137 -> -0.117136 from the new accumulation order,
-  difference 1e-6).
+  (fingerprints: -0.117136, 0.419834, 0.045633, 0.041174, 0.066217; last-digit
+  changes from the faster attention reduction are 1e-6).
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
   user. Main wall: matmul is still ~199 ms of the 237 ms 3-token call; shared
   activation reads and register-limited occupancy remain the largest part.
   Weight stream itself is near bandwidth floor (~55 ms per sweep).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) local-size variants with the new low-register kernel; (3) 8-token chunks
-  to cut weight sweeps for 16-token inputs; (4) attention / non-matmul profile
-  at 16 tokens; (5) 4-bit weights if bandwidth stays the wall. See Experiment
-  log and bead qsx.
+  (2) integrate the 8-token chunk kernel for inputs >4 tokens (cuts weight
+  sweeps for 5-8 and 16 tokens; qbench measured ~16-33% faster per token on
+  model shapes); (3) 4-bit weights if bandwidth stays the wall; (4) further
+  matmul shared-load/occupancy work. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -547,6 +546,36 @@ ms; 16 tokens 973.0 -> 926.8 ms; 17 tokens 1140.5 -> 1069.2 ms.
 
 Next: test local sizes with the lower-register kernel and an 8-token chunk
 kernel (to halve weight sweeps on 16-token inputs).
+
+8-token chunk prototype (`gemm_t8_chunk_aw`, local XL[64], each thread stages
+two tokens, weight-scale folding, split LO/HI scopes):
+
+| shape | t4 4 tokens | t8 8 tokens | t8 per-4 equivalent |
+|---|---|---|---|
+| gu 6144x1024 | 3.04 ms | 4.84 ms | 2.42 ms (-20%) |
+| qkv 4096x1024 | 2.33 ms | 3.92 ms | 1.96 ms (-16%) |
+| down 1024x3072 | 2.54 ms | 3.40 ms | 1.70 ms (-33%) |
+| o 1024x2048 | 1.55 ms | 2.14 ms | 1.07 ms (-31%) |
+| big 61440x1024 | 23.66 ms | 40.05 ms | 20.0 ms (+18% slower) |
+
+T8 has wg=800. It is a clear win per token on the model's small matrices, and
+slower on the huge stress shape; use T8 for real model token chunks >4.
+
+Attention rewrite: the old kernel ran one 128-thread group per (token, head)
+and gave one whole 128-element dot product to a single thread (up to 16 busy
+threads out of 128). New kernel uses local size D/4=32 (one warp): each lane
+holds a float4 of qi/kj, QK dot reduces through shared memory with a tree, and
+the value accumulation is a float4 FMA per lane; softmax stays on lane 0.
+Host launch changed to global n*H*(D/4), local D/4. Verified fingerprints:
+1 token -0.117136, 2 tokens 0.419834, 3 tokens 0.045633, 16 tokens 0.041174,
+17 tokens 0.066217 (all last-digit changes from reduction order, within 1e-6).
+Warm timings: 1 token 149.1 -> 140.5 ms; 3 tokens 224.6 -> 208.4-209.2 ms;
+16 tokens 926.8 -> 836.4 ms; 17 tokens 1069.2 -> 969.6 ms. Verbose profile at
+16 tokens: matmul 749.8/750.2 ms, attention 40.1/39.9 (was 131.4/131.5),
+qk_norm_rope 21.6/21.7, rmsnorm 4.7, swiglu 6.9, embed_q8 0.3, l2norm 0.1.
+
+Next: integrate T8 into the backend dispatch for token chunks >4, verify
+fingerprints and timings, then continue on matmul shared loads / 4-bit weights.
 
 ## Sources
 
