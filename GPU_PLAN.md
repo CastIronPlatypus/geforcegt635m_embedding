@@ -15,10 +15,10 @@ on the Fermi card, with no CPU compute engine.
   + float4 RMSNorm/SwiGLU + GQA tiled attention for n>=32):
   1 token 140.3 ms; 3 tokens 198.6 ms; 5 tokens 318.9 ms; 13 tokens 579.9 ms;
   16 tokens 550.1 ms; 17 tokens 680.5 ms; 32 tokens 1089.7 ms; 1024 tokens
-  49.91 s (20.5 tok/s). CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
+  49.16 s (20.8 tok/s). CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
   before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 4.1x
   faster at 3 tokens, 6.1x at 16 tokens). 1024-token baseline before tiled
-  attention was 269.4 s; now 5.4x faster.
+  attention was 269.4 s; now 5.5x faster.
 - Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
   7, 9, 12, 13, 16, 17, 32). Current fingerprints: 1 -0.117136, 3 0.045633,
   5 -0.077821 (CPU -0.077822, 1e-6), 12 0.057992 (CPU 0.057993, 1e-6),
@@ -26,8 +26,8 @@ on the Fermi card, with no CPU compute engine.
   32 0.149735 (CPU 0.149734, 1e-6), 1024 0.165392 (old tiled 0.165390).
   All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall at 1024 tokens: matmul 32.22 s (64% of verbose 59.9 s;
-  non-verbose total 49.9 s), attention 15.06 s (30%), qk_norm_rope 0.66 s,
+  user. Main wall at 1024 tokens: matmul 32.20 s (65% of verbose 58.9 s;
+  non-verbose total 49.2 s), attention 14.37 s (29%), qk_norm_rope 0.66 s,
   swiglu 0.17 s, rmsnorm 0.07 s. Matmul shared activation reads and
   register-limited occupancy remain the largest part; attention shared K/V
   loads, barriers and reduction/softmax loops remain. Program build is now
@@ -38,7 +38,8 @@ on the Fermi card, with no CPU compute engine.
   no speedup per sweep, slower than T16 for 16 tokens); GQA tiled attention
   with BK4 (56.0 ms at n=256 vs 42.8 ms with BK8); attention score-on-the-fly
   without the score barrier (42.7 ms vs 38.4 ms); attention K/V register
-  prefetch (41.3 ms vs 37.3 ms); T16 p16v staging (mixed, ~1% overall).
+  prefetch (41.3 ms vs 37.3 ms); T16 p16v staging (mixed, ~1% overall);
+  T16 loop-compute variant (wg 576, slower than unrolled p8v).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
   (2) matmul register cuts for more occupancy / further staging work;
   (3) attention reduction layout/vector loads; (4) 4-bit weights if bandwidth
@@ -790,6 +791,15 @@ where only lane 0 wrote the new max (head B needed lane 16). Verified n=32
 GPU 0.149735 vs CPU 0.149734; n=1024 fingerprint 0.165392. 1024 verbose:
 attention 17.66 -> 15.06 s, matmul 32.22 s, qk 0.663 s, rmsnorm 0.074 s,
 swiglu 0.166 s; non-verbose total 49.91 s (20.5 tok/s).
+
+Attention reduction layout: key-major padded QK partials (stride 36, one lane
+per head/key, eight float4 shared loads) cut attnbench n=256 37.25 ->
+35.34 ms. Integrated into `attention_tiled`. Also tested T16 loop-compute
+variant (wg 576, not enough for 3 groups at L256) which was slightly slower;
+rejected. Verified n=32 GPU 0.149735 vs CPU 0.149734; n=1024 fingerprint
+0.165390 (within 2e-6 of 0.165392). 1024 verbose: attention 15.06 -> 14.37 s,
+matmul 32.20 s, qk 0.663 s, rmsnorm 0.074 s, swiglu 0.166 s; non-verbose
+total 49.16 s (20.8 tok/s).
 
 ## Sources
 

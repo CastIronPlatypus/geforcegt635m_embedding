@@ -666,7 +666,8 @@ __kernel void attention(__global const float *qkv,
 // query-heads. Online softmax keeps two float4 output accumulators per lane.
 // K/V are stored transposed as four scalar planes for conflict-free shared
 // loads; the running max lives in shared memory so exp lanes compute it
-// without an extra barrier.
+// without an extra barrier, and QK partials use a key-major padded layout so
+// one lane per head/key reduces 32 partials with eight float4 shared loads.
 __kernel void attention_tiled(__global const float *qkv,
                                   __global float *out,
                                   int n, int H, int HK, int D,
@@ -685,14 +686,12 @@ __kernel void attention_tiled(__global const float *qkv,
     const float scale = rsqrt((float)D);
     __local float Kt[4 * BK * 32];
     __local float Vt[4 * BK * 32];
-    __local float red[BQ * 2 * 32 * 9];
+    __local float red[BQ * 2 * 288];
     __local float sw[BQ * 2 * 11];
-    __local float part[BQ * 32];
-    __local float *rwA = red + (warp * 2) * 32 * 9;
-    __local float *rwB = red + (warp * 2 + 1) * 32 * 9;
+    __local float *rwA = red + (warp * 2) * 288;
+    __local float *rwB = red + (warp * 2 + 1) * 288;
     __local float *swA = sw + (warp * 2) * 11;
     __local float *swB = sw + (warp * 2 + 1) * 11;
-    __local float *pw = part + warp * 32;
     float4 qA = (float4)0, qB = (float4)0;
     if (i < n) {
         const __global float4 *qa4 =
@@ -744,26 +743,22 @@ __kernel void attention_tiled(__global const float *qkv,
             for (int jj = 0; jj < BK; ++jj) {
                 const int kb = jj * 32 + lane;
                 const float kx = Kt[kb], ky = Kt[BK * 32 + kb], kz = Kt[2 * BK * 32 + kb], kw = Kt[3 * BK * 32 + kb];
-                rwA[lane * 9 + jj] = qA.x * kx + qA.y * ky + qA.z * kz + qA.w * kw;
-                rwB[lane * 9 + jj] = qB.x * kx + qB.y * ky + qB.z * kz + qB.w * kw;
+                rwA[jj * 36 + lane] = qA.x * kx + qA.y * ky + qA.z * kz + qA.w * kw;
+                rwB[jj * 36 + lane] = qB.x * kx + qB.y * ky + qB.z * kz + qB.w * kw;
             }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (i < n) {
-            const int head = lane >> 4;
-            const int key = (lane >> 1) & 7;
-            const int grp = lane & 1;
-            __local float *rw = head ? rwB : rwA;
-            float sum = 0.0f;
-            for (int l = 0; l < 16; ++l) sum += rw[(grp * 16 + l) * 9 + key];
-            pw[lane] = sum;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (i < n && lane < 16) {
             const int head = lane >> 3;
             const int key = lane & 7;
+            __local float *rw = head ? rwB : rwA;
+            const int base = key * 36;
+            float sum = 0.0f;
+            for (int q = 0; q < 8; ++q) {
+                const float4 a = *(const __local float4 *)(rw + base + q * 4);
+                sum += a.x + a.y + a.z + a.w;
+            }
             const int j = jb + key;
-            float sum = pw[head * 16 + key * 2] + pw[head * 16 + key * 2 + 1];
             const float sc = (j <= i) ? sum * scale : -1e30f;
             if (head == 0) swA[key] = sc;
             else swB[key] = sc;

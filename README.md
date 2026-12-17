@@ -82,11 +82,11 @@ targets that, so this repo implements the model directly.
    |---|---|---|
    | "hello world" (3 tokens) | 0.20 s | 1.30 s |
    | 16-token input | 0.59 s | 6.84 s |
-   | 1024-token input | 49.9 s | - |
+   | 1024-token input | 49.2 s | - |
 
    Warm timings: 3 tokens 198.6 ms; 16 tokens 550.1 ms; 17 tokens
    680.5 ms; 13 tokens 579.9 ms; 1 token 140.3 ms; 5 tokens 318.9 ms;
-   32 tokens 1089.7 ms; 1024 tokens 49.91 s (20.5 tok/s, down from 269.4 s
+   32 tokens 1089.7 ms; 1024 tokens 49.16 s (20.8 tok/s, down from 269.4 s
    before tiled attention). The first call in a process also pays the one-time
    load: program build ~0.48 s plus weight repack/upload ~1.0 s. Two repeated
    runs differ by under 0.5%.
@@ -95,9 +95,9 @@ targets that, so this repo implements the model directly.
    495 MB in the tiled layout. On the 3-token call, matmul kernels take ~179 ms
    and all other kernels ~19 ms of the ~199 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). At 1024 tokens, verbose
-   stage times are matmul 32.22 s, attention 15.06 s, qk_norm_rope 0.66 s,
+   stage times are matmul 32.20 s, attention 14.37 s, qk_norm_rope 0.66 s,
    swiglu 0.17 s, rmsnorm 0.07 s (verbose adds ~10 s of drain overhead; the
-   non-verbose total is 49.9 s). Measured ceilings:
+   non-verbose total is 49.2 s). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
    ~78 GMAC/s for arithmetic, and shared activation reads plus staging still
    cost most of the matmul time. `GPU_PLAN.md` records the research, the
