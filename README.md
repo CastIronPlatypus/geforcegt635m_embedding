@@ -47,8 +47,9 @@ targets that, so this repo implements the model directly.
    kernel, and 13-15 tokens ride the sixteen-slot kernel with slack tokens,
    because this driver's shader translator rejects three-accumulator shapes).
    The multi-token kernels walk one 4-weight chunk at a time and stage each
-   32-value activation block in a fixed local buffer with two barriers per
-   block. All four warps stage the block in parallel.
+   32-value activation block in a fixed local buffer. T4 stages four K blocks
+   per barrier at local size 128; T8 and T16 use 256-thread workgroups so one
+   staged block and one barrier pair serve more output rows.
    Low and high weight halves are loaded in separate scopes to keep register
    pressure low. Attention uses one 32-lane warp per (token, head), with each
    lane handling a float4 of the 128-element head dimension.
@@ -63,7 +64,7 @@ targets that, so this repo implements the model directly.
 
    The CPU path was verified against HuggingFace `transformers` Q8_0 to 1e-6.
    The fused GPU path was verified on the GT 635M (rusticl device `NVC1`)
-   against the CPU path at 2, 3, 5, 7, 9, 10, 13, 16 and 17 tokens (every
+   against the CPU path at 2, 3, 5, 7, 9, 10, 12, 13, 16 and 17 tokens (every
    matmul path: t1, t2, t4, t8 and t16). Fingerprints agree to 2e-6 with
    last-digit rounding differences only.
 3. **Measure** — warm non-verbose runs on `darksloth` with
@@ -71,17 +72,17 @@ targets that, so this repo implements the model directly.
 
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
-   | "hello world" (3 tokens) | 0.21 s | 1.30 s |
-   | 16-token input | 0.65 s | 6.84 s |
+   | "hello world" (3 tokens) | 0.20 s | 1.30 s |
+   | 16-token input | 0.62 s | 6.84 s |
 
-   Warm timings: 3 tokens 208.4-209.9 ms; 16 tokens 651.9 ms; 17 tokens
-   791.4 ms; 13 tokens 634.5 ms; 1 token 140.5 ms; 5 tokens 335.5 ms. The first call
+   Warm timings: 3 tokens 201.9 ms; 16 tokens 620.4 ms; 17 tokens
+   755.3 ms; 13 tokens 600.8 ms; 1 token 140.5 ms; 5 tokens 327.3 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
-   495 MB in the tiled layout. On the 3-token call, matmul kernels take ~188 ms
-   and all other kernels ~22 ms of the ~210 ms warm time; launch gaps are hidden
+   495 MB in the tiled layout. On the 3-token call, matmul kernels take ~179 ms
+   and all other kernels ~23 ms of the ~202 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
    ~78 GMAC/s for arithmetic, and shared activation reads plus staging still

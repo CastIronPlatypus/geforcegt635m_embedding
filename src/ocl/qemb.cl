@@ -104,13 +104,13 @@ __kernel void matmul_q8_t1(__global const uint4 *LO,
     ACC = fma((W).z, (P).z, ACC); ACC = fma((W).w, (P).w, ACC); \
 } while (0)
 
-#define CHUNK4(QA, QB, QC, QD, C) do { \
+#define CHUNK4B(QA, QB, QC, QD, C, O) do { \
     const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)); \
     float4 p; \
-    p = XL[(C)];      FMA4T(s0, w, p); \
-    p = XL[8 + (C)];  FMA4T(s1, w, p); \
-    p = XL[16 + (C)]; FMA4T(s2, w, p); \
-    p = XL[24 + (C)]; FMA4T(s3, w, p); \
+    p = XL[(O) + (C)];      FMA4T(s0, w, p); \
+    p = XL[(O) + 8 + (C)];  FMA4T(s1, w, p); \
+    p = XL[(O) + 16 + (C)]; FMA4T(s2, w, p); \
+    p = XL[(O) + 24 + (C)]; FMA4T(s3, w, p); \
 } while (0)
 
 #define CHUNK2(QA, QB, QC, QD, C) do { \
@@ -191,39 +191,45 @@ __kernel void matmul_q8_t4(__global const uint4 *LO,
     const int gid = (int)get_global_id(0);
     const int row = gid < rows ? gid : rows - 1;
     const int lane = row & 31;
-    __local float4 XL[32];
+    // Four K blocks staged per barrier: 4 blocks x 4 tokens x 32 floats.
+    __local float4 XL[128];
     __local float *XLS = (__local float *)XL;
     const int wb = (row >> 5) * nblk * 32 + lane;
-    const int so = wb;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    for (int cb = 0; cb < nblk; ++cb) {
-        const int tok = lid >> 5;
-        const int jj = lid & 31;
+    const int tok = lid >> 5;
+    const int jj = lid & 31;
+    for (int cb = 0; cb < nblk; cb += 4) {
         const size_t xb = (size_t)(tok_off + tok) * x_stride
                         + (size_t)(cb << 5) + jj;
-        XLS[tok * 32 + jj] = x[xb];
+        XLS[0 * 128 + tok * 32 + jj] = x[xb + 0];
+        XLS[1 * 128 + tok * 32 + jj] = x[xb + 32];
+        XLS[2 * 128 + tok * 32 + jj] = x[xb + 64];
+        XLS[3 * 128 + tok * 32 + jj] = x[xb + 96];
         barrier(CLK_LOCAL_MEM_FENCE);
-        const int o = wb + cb * 32;
-        const float sc = ST[so + cb * 32];
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        {
-            const char16 q0 = as_char16(LO[o]);
-            CHUNK4(q0.s0, q0.s1, q0.s2, q0.s3, 0);
-            CHUNK4(q0.s4, q0.s5, q0.s6, q0.s7, 1);
-            CHUNK4(q0.s8, q0.s9, q0.sa, q0.sb, 2);
-            CHUNK4(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        for (int sb = 0; sb < 4; ++sb) {
+            const int o = wb + (cb + sb) * 32;
+            const float sc = ST[wb + (cb + sb) * 32];
+            const int off = sb * 32;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            {
+                const char16 q0 = as_char16(LO[o]);
+                CHUNK4B(q0.s0, q0.s1, q0.s2, q0.s3, 0, off);
+                CHUNK4B(q0.s4, q0.s5, q0.s6, q0.s7, 1, off);
+                CHUNK4B(q0.s8, q0.s9, q0.sa, q0.sb, 2, off);
+                CHUNK4B(q0.sc, q0.sd, q0.se, q0.sf, 3, off);
+            }
+            {
+                const char16 q1 = as_char16(HI[o]);
+                CHUNK4B(q1.s0, q1.s1, q1.s2, q1.s3, 4, off);
+                CHUNK4B(q1.s4, q1.s5, q1.s6, q1.s7, 5, off);
+                CHUNK4B(q1.s8, q1.s9, q1.sa, q1.sb, 6, off);
+                CHUNK4B(q1.sc, q1.sd, q1.se, q1.sf, 7, off);
+            }
+            acc0 = fma(s0, sc, acc0);
+            acc1 = fma(s1, sc, acc1);
+            acc2 = fma(s2, sc, acc2);
+            acc3 = fma(s3, sc, acc3);
         }
-        {
-            const char16 q1 = as_char16(HI[o]);
-            CHUNK4(q1.s0, q1.s1, q1.s2, q1.s3, 4);
-            CHUNK4(q1.s4, q1.s5, q1.s6, q1.s7, 5);
-            CHUNK4(q1.s8, q1.s9, q1.sa, q1.sb, 6);
-            CHUNK4(q1.sc, q1.sd, q1.se, q1.sf, 7);
-        }
-        acc0 = fma(s0, sc, acc0);
-        acc1 = fma(s1, sc, acc1);
-        acc2 = fma(s2, sc, acc2);
-        acc3 = fma(s3, sc, acc3);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (gid < rows) {
@@ -275,11 +281,11 @@ __kernel void matmul_q8_t8(__global const uint4 *LO,
     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
     const int tok0 = lid >> 5;
     const int jj = lid & 31;
+    // Local size 256: eight warps each stage one token.
     for (int cb = 0; cb < nblk; ++cb) {
         const size_t xb = (size_t)(tok_off + tok0) * x_stride
                         + (size_t)(cb << 5) + jj;
         XLS[tok0 * 32 + jj] = x[xb];
-        XLS[(tok0 + 4) * 32 + jj] = x[xb + 4 * (size_t)x_stride];
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
         const float sc = ST[so + cb * 32];
@@ -315,7 +321,8 @@ __kernel void matmul_q8_t8(__global const uint4 *LO,
 }
 
 // Sixteen tokens per weight sweep for the 16-token benchmark and 13-16 token
-// tails. XL is 2 KiB of local memory; each of the four warps stages four tokens.
+// tails. XL is 2 KiB of local memory; at local size 256 each of the eight warps
+// stages two tokens.
 #define CHUNK16(QA, QB, QC, QD, C) do { \
     const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)) * sc; \
     float4 p; \
@@ -363,10 +370,8 @@ __kernel void matmul_q8_t16(__global const uint4 *LO,
     for (int cb = 0; cb < nblk; ++cb) {
         const size_t xb = (size_t)(tok_off + warp) * x_stride
                         + (size_t)(cb << 5) + jj;
-        XLS[(warp + 0) * 32 + jj] = x[xb];
-        XLS[(warp + 4) * 32 + jj] = x[xb + 4 * (size_t)x_stride];
+        XLS[warp * 32 + jj] = x[xb];
         XLS[(warp + 8) * 32 + jj] = x[xb + 8 * (size_t)x_stride];
-        XLS[(warp + 12) * 32 + jj] = x[xb + 12 * (size_t)x_stride];
         barrier(CLK_LOCAL_MEM_FENCE);
         const int o = wb + cb * 32;
         const float sc = ST[wb + cb * 32];

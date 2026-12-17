@@ -40,6 +40,7 @@ namespace {
 // Rows per GEMM work-group. Each lane owns a whole output row, so the group size
 // only sets scheduling granularity; 128 measured fastest on this device.
 constexpr int kMmLocal = 128;
+constexpr int kMmLocalWide = 256;
 constexpr int kEmbedLocal = 128;
 
 void check(cl_int e, const char *what) {
@@ -619,7 +620,11 @@ struct Engine {
                 check(clSetKernelArg(k, 7, sizeof(int), &t0), "arg mm tok_off");
                 check(clSetKernelArg(k, 8, sizeof(int), &x_stride), "arg mm x_stride");
                 check(clSetKernelArg(k, 9, sizeof(int), &add_res), "arg mm add_res");
-                run(k, static_cast<size_t>(w.rows), kMmLocal, "matmul_q8");
+                const size_t mm_local =
+                    (k == k_t8 || k == k_t16) ? kMmLocalWide : kMmLocal;
+                const size_t mm_global =
+                    ((static_cast<size_t>(w.rows) + mm_local - 1) / mm_local) * mm_local;
+                run(k, mm_global, mm_local, "matmul_q8");
                 t0 += nt;
             }
         };

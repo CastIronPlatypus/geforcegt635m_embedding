@@ -10,24 +10,24 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T8/T16):
-  1 token 140.5 ms; 3 tokens 208.4-209.9 ms; 5 tokens 335.5 ms; 13 tokens
-  634.5 ms; 16 tokens 651.9 ms; 17 tokens 791.4 ms. CPU: 1.30 s (3 tokens),
-  6.84 s (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms,
-  16 tokens 3337 ms (now 3.9x faster at 3 tokens, 5.1x at 16 tokens).
-- Correctness: matches CPU at 1, 2, 3, 5, 7, 9, 13, 16 and 17 tokens within
+- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T4
+  four-block staging + T8/T16 local256):
+  1 token 140.5 ms; 3 tokens 201.9 ms; 5 tokens 327.3 ms; 13 tokens 600.8 ms;
+  16 tokens 620.4 ms; 17 tokens 755.3 ms. CPU: 1.30 s (3 tokens), 6.84 s
+  (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
+  3337 ms (now 4.1x faster at 3 tokens, 5.4x at 16 tokens).
+- Correctness: matches CPU at 1, 2, 3, 5, 7, 9, 12, 13, 16 and 17 tokens within
   2e-6 (fingerprints: -0.117136, 0.419834, 0.045633, 0.057994 [-0.057993 CPU],
   0.041174, 0.066217; last-digit changes are 1e-6 or less; 5-token GPU
   -0.077820 vs CPU -0.077822, a 2e-6 difference from weight-scale accumulation
   order). All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~188 ms of the ~210 ms 3-token call and
-  ~573 ms of the 652 ms 16-token call; shared activation reads and
+  user. Main wall: matmul is still ~179 ms of the ~202 ms 3-token call and
+  ~539 ms of the 620 ms 16-token call; shared activation reads and
   register-limited occupancy remain the largest part. Weight stream itself is
   near bandwidth floor (~55 ms per sweep).
-- Rejected since last update: 2-way split-K (`gemm_t4_splitk2`) is slower on
-  every shape, including down/o (wg falls 896 -> 672 and the extra local
-  reduction costs more than the added groups gain).
+- Rejected: 2-way split-K; T16 multi-block staging (2/4 blocks per barrier);
+  T4 local256; T8 four-block staging; T16 local512 (mixed, worse on gu/o).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
   (2) further shared-load/occupancy work; (3) 4-bit weights if bandwidth
   stays the wall; (4) attention/qk_norm tuning. See Experiment log and bead qsx.
@@ -631,6 +631,56 @@ GPU vs CPU: 13 tokens GPU 0.057994 vs CPU 0.057993; 16 tokens
 834.7 -> 791.4 ms. Verbose profile at 16 tokens: matmul 572.6/573.5 ms
 (was 614.5/615.5), attention 39.6/39.9, qk_norm_rope 21.1/21.5, rmsnorm
 4.8/4.9, swiglu 6.4/6.7.
+
+T16 multi-block staging prototypes (`gemm_t16_p2/p4`, 2 or 4 K blocks staged
+per barrier). First run had a staging stride bug (used 128 float4 instead of
+512 floats per block, so blocks overlapped); after fixing, qbench timings:
+
+| shape | t16 | t16_p2 | t16_p4 |
+|---|---|---|---|
+| gu 6144x1024 | 9.15 ms | 8.78 ms | 8.83 ms |
+| qkv 4096x1024 | 6.20 ms | 6.37 ms | 6.32 ms |
+| down 1024x3072 | 4.77 ms | 5.05 ms | 5.02 ms |
+| o 1024x2048 | 3.26 ms | 3.24 ms | 3.72 ms |
+| big 61440x1024 | 81.51 ms | 80.22 ms | 78.94 ms |
+
+Gains are small or negative on the model shapes (qkv/down/o lose), so not
+adopted. Also tested T8_p4 (wg 800->736): gu5.15->5.18, qkv3.93->3.89,
+down3.42->3.37, o2.48->2.49, big40.12->39.33; roughly neutral, not adopted.
+
+T4 four-block staging (`gemm_t4_p4`: XL[128] float4 = 2 KiB, four K blocks
+staged per barrier, local size128, 8 iterations for K=1024; wg 896->800):
+qbench gu 3.44->3.50, qkv 2.49->2.39, down 2.27->1.95, o 1.59->1.53,
+big 23.71->23.67 (small-shape run-to-run variance is a few per cent; p4 won
+qkv/down/o in both runs). Integrated into `matmul_q8_t4`; all model nblk
+values (32, 64, 96) are multiples of four. Verified GPU vs CPU: 3 tokens
+0.045633, 12 tokens 0.057994 vs CPU 0.057993, 16 tokens 0.041174. Warm
+timings: 3 tokens 209.9 -> 201.9 ms; 5 tokens 336.0 ms; 12 tokens 635.1 ms;
+16 tokens 652.9 ms; 17 tokens 790.7 ms. Verbose 3 tokens: matmul 188 ->
+179.4/179.5 ms, attention 3.0, qk_norm_rope 5.7/5.8, rmsnorm 3.8/3.9,
+swiglu 2.1.
+
+Local-size sweep (generic staging kernel, 128 vs 256/512 threads; larger
+workgroups share one staged activation buffer across more output rows, so
+staging loads and barrier waits per row fall):
+
+| shape | t4 L128 | t4 L256 | t8 L128 | t8 L256 | t16 L128 | t16 L256 | t16 L512 |
+|---|---|---|---|---|---|---|---|
+| gu | 3.64 | 3.64 | 5.33 | 5.17 | 8.79 | 8.14 | 8.78 |
+| qkv | 2.83 | 2.86 | 3.98 | 3.90 | 6.66 | 6.30 | 6.23 |
+| down | 2.53 | 2.61 | 3.50 | 3.34 | 5.25 | 4.94 | 4.87 |
+| o | 1.84 | 1.85 | 2.40 | 2.35 | 3.37 | 3.13 | 3.16 |
+| big | 24.65 | 25.45 | 40.69 | 40.52 | 83.25 | 77.84 | 77.32 |
+
+T4 keeps local size128 (L256 slightly worse). T8 and T16 use local size256
+(8 warps; T8 each warp stages one token, T16 each warp stages two tokens);
+T16 L512 was mixed (worse on gu, slightly better on qkv/down/big). Host now
+launches T8/T16 at local256 with global rounded up to a multiple of the local
+size. Verified fingerprints: 5 -0.077820, 13 0.057994, 16 0.041174,
+17 0.066217 (all unchanged). Warm timings: 5 tokens 335.5 -> 327.3 ms;
+13 tokens 634.5 -> 600.8 ms; 16 tokens 651.9 -> 620.4 ms; 17 tokens
+791.4 -> 755.3 ms. Verbose 16 tokens: matmul 572.6 -> 538.9 ms, attention
+39.7, qk_norm_rope 21.0/21.3, rmsnorm 4.8/4.9, swiglu 6.5/6.7.
 
 ## Sources
 
