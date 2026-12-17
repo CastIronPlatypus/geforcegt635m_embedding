@@ -53,8 +53,9 @@ targets that, so this repo implements the model directly.
    Low and high weight halves are loaded in separate scopes to keep register
    pressure low. Attention and QK-norm/RoPE pack four heads of one token into
    each 128-thread workgroup (one 32-lane warp per head); each lane handles a
-   float4 of the 128-element head dimension, and attention reduces up to 16
-   keys per lane-bank in two barriers instead of a tree per key.
+   float4 of the 128-element head dimension, attention reduces up to 16 keys
+   per lane-bank in two barriers instead of a tree per key, and QK-norm
+   computes each workgroup's RoPE cos/sin table once in shared memory.
 
    Q, K and V weights are packed into one 4096-row matrix and run as one
    matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
@@ -77,8 +78,8 @@ targets that, so this repo implements the model directly.
    | "hello world" (3 tokens) | 0.20 s | 1.30 s |
    | 16-token input | 0.59 s | 6.84 s |
 
-   Warm timings: 3 tokens 200.9 ms; 16 tokens 591.3 ms; 17 tokens
-   727.1 ms; 13 tokens 584.0 ms; 1 token 142.5 ms; 5 tokens 321.1 ms. The first call
+   Warm timings: 3 tokens 199.0 ms; 16 tokens 590.1 ms; 17 tokens
+   724.7 ms; 13 tokens 584.0 ms; 1 token 142.5 ms; 5 tokens 321.1 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 

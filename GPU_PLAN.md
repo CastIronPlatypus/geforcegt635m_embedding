@@ -11,11 +11,11 @@ on the Fermi card, with no CPU compute engine.
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
 - Best warm timings (non-verbose, split LO/HI scopes + T4 four-block staging
-  + T8/T16 local256 + packed-head attention/QK-norm):
-  1 token 142.5 ms; 3 tokens 200.9 ms; 5 tokens 321.1 ms; 13 tokens 584.0 ms;
-  16 tokens 591.3 ms; 17 tokens 727.1 ms. CPU: 1.30 s (3 tokens), 6.84 s
+  + T8/T16 local256 + packed-head attention/QK-norm with shared RoPE table):
+  1 token 142.5 ms; 3 tokens 199.0 ms; 5 tokens 321.1 ms; 13 tokens 584.0 ms;
+  16 tokens 590.1 ms; 17 tokens 724.7 ms. CPU: 1.30 s (3 tokens), 6.84 s
   (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
-  3337 ms (now 4.1x faster at 3 tokens, 5.6x at 16 tokens).
+  3337 ms (now 4.1x faster at 3 tokens, 5.7x at 16 tokens).
 - Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
   7, 9, 12, 13, 16, 17). Current fingerprints: 1 -0.117136, 3 0.045633,
   5 -0.077822 (CPU -0.077822), 12/13 0.057992 (CPU 0.057993), 16 0.041175
@@ -712,6 +712,14 @@ Warm timings: 1 token 142.5 ms; 3 tokens 200.9 ms; 5 tokens 321.1 ms;
 13 tokens 584.0 ms; 16 tokens 591.3 ms; 17 tokens 727.1 ms. Verbose 16
 tokens: matmul 538.8 ms, attention 18.3 ms, qk_norm_rope 15.5/15.6 ms,
 rmsnorm 4.7 ms, swiglu 6.5 ms.
+
+QK-norm packed workgroups then share one RoPE cos/sin table: warp 0 computes
+cos/sin for all D/2 pairs into local csn[128] while the other warps normalize,
+then the existing barrier orders both before rotation. Replaces 4x redundant
+pow/cos/sin per token/head group. 16-token qk_norm_rope 15.5 -> 13.1-13.3 ms;
+warm 3 tokens 199.0 ms, 16 tokens 590.1 ms, 17 tokens 724.7 ms. Fingerprints
+unchanged: 1 -0.117136, 3 0.045633, 5 -0.077822, 16 0.041175, 17 0.066217.
+Attention 18.6 ms, matmul 538.7 ms.
 
 ## Sources
 

@@ -519,14 +519,24 @@ __kernel void qk_norm_rope(__global float *qkv,
     const float4 wv = w4[lane];
     p4[lane] = (float4)(v.x * inv * wv.x, v.y * inv * wv.y,
                         v.z * inv * wv.z, v.w * inv * wv.w);
-    barrier(CLK_LOCAL_MEM_FENCE);
+    __local float csn[128];
     const int hstep = D / 2;
+    if (lg == 0) {
+        for (int r = 0; r < 2; ++r) {
+            const int c = lane + r * lanes;
+            if (c < hstep) {
+                const float freq = pow(theta, -2.0f * (float)c / (float)D);
+                const float a = (float)pos * freq;
+                csn[2 * c] = cos(a);
+                csn[2 * c + 1] = sin(a);
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
     for (int r = 0; r < 2; ++r) {
         const int c = lane + r * lanes;
         if (c < hstep) {
-            const float freq = pow(theta, -2.0f * (float)c / (float)D);
-            const float a = (float)pos * freq;
-            const float cs = cos(a), sn = sin(a);
+            const float cs = csn[2 * c], sn = csn[2 * c + 1];
             const float x0 = p[c], x1 = p[c + hstep];
             p[c] = x0 * cs - x1 * sn;
             p[c + hstep] = x0 * sn + x1 * cs;
