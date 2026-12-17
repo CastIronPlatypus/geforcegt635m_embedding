@@ -10,24 +10,27 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T8):
-  1 token 140.5 ms; 3 tokens 208.4-209.4 ms; 5 tokens 335.5 ms; 16 tokens
-  699.0 ms; 17 tokens 834.7 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens).
-  Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now
-  3.9x faster at 3 tokens, 4.8x at 16 tokens).
-- Correctness: matches CPU at 1, 2, 3, 16 and 17 tokens within 1e-6
-  (fingerprints: -0.117136, 0.419834, 0.045633, 0.041174, 0.066217; last-digit
-  changes are 1e-6 or less; 5-token GPU -0.077820 vs CPU -0.077822, a 2e-6
-  difference from T8 weight-scale accumulation order).
+- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T8/T16):
+  1 token 140.5 ms; 3 tokens 208.4-209.9 ms; 5 tokens 335.5 ms; 13 tokens
+  634.5 ms; 16 tokens 651.9 ms; 17 tokens 791.4 ms. CPU: 1.30 s (3 tokens),
+  6.84 s (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms,
+  16 tokens 3337 ms (now 3.9x faster at 3 tokens, 5.1x at 16 tokens).
+- Correctness: matches CPU at 1, 2, 3, 5, 7, 9, 13, 16 and 17 tokens within
+  2e-6 (fingerprints: -0.117136, 0.419834, 0.045633, 0.057994 [-0.057993 CPU],
+  0.041174, 0.066217; last-digit changes are 1e-6 or less; 5-token GPU
+  -0.077820 vs CPU -0.077822, a 2e-6 difference from weight-scale accumulation
+  order). All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~199 ms of the 237 ms 3-token call; shared
-  activation reads and register-limited occupancy remain the largest part.
-  Weight stream itself is near bandwidth floor (~55 ms per sweep).
+  user. Main wall: matmul is still ~188 ms of the ~210 ms 3-token call and
+  ~573 ms of the 652 ms 16-token call; shared activation reads and
+  register-limited occupancy remain the largest part. Weight stream itself is
+  near bandwidth floor (~55 ms per sweep).
+- Rejected since last update: 2-way split-K (`gemm_t4_splitk2`) is slower on
+  every shape, including down/o (wg falls 896 -> 672 and the extra local
+  reduction costs more than the added groups gain).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) split-K for the 1024-row output and down matrices (grid-limited to 16
-  warps/SM at local128; splitting K doubles groups/warps); (3) further
-  shared-load/occupancy work; (4) 4-bit weights if bandwidth stays the wall.
-  See Experiment log and bead qsx.
+  (2) further shared-load/occupancy work; (3) 4-bit weights if bandwidth
+  stays the wall; (4) attention/qk_norm tuning. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -590,9 +593,44 @@ Verified GPU vs CPU: 1 -0.117136, 2 0.419834, 3 0.045633, 4 -0.008407,
 614.5/615.5 ms, attention 39.7, qk_norm_rope 21.1/21.3, rmsnorm 4.6/4.7,
 swiglu 6.6, embed_q8 0.2/0.3, l2norm 0.1.
 
-Next: test 2-way split-K for rows=1024 matrices (o and down), which currently
-have only 32 warps total (16/SM) while the kernel allows ~28/SM. Also consider
-a T8 split-K version later if T4 split-K pays.
+2-way split-K prototype (`gemm_t4_splitk2`: each workgroup has two 64-lane
+halves, each half handles half the K blocks with its own local XLA/XLB, and
+half 1 reduces its partial sums through a 2x64x4 local buffer; host launches
+`g=rows*2`). qbench shape timings (4 tokens):
+
+| shape | t4_chunk_aw_split | t4_splitk2 |
+|---|---|---|
+| gu 6144x1024 | 3.24 ms | 3.79 ms |
+| qkv 4096x1024 | 2.82 ms | 3.10 ms |
+| down 1024x3072 | 2.57 ms | 2.67 ms |
+| o 1024x2048 | 1.81 ms | 1.92 ms |
+| big 61440x1024 | 23.76 ms | 29.00 ms |
+
+Split-K is rejected: wg drops from 896 to 672 (extra local buffers and
+reduction code raise register pressure), and down/o still lose 4-6%. The grid
+for 1024-row matrices was not the limiting factor.
+
+16-token chunk prototype (`gemm_t16_chunk_aw`, local XL[128] float4 = 2 KiB,
+four warps each stage four tokens, weight-scale folding, split LO/HI scopes):
+
+| shape | t8 | t16 | 2x t8 vs t16 |
+|---|---|---|---|
+| gu 6144x1024 | 5.27 ms | 9.22 ms | 10.54 -> 9.22 ms (-13%) |
+| qkv 4096x1024 | 3.94 ms | 6.51 ms | 7.88 -> 6.51 ms (-17%) |
+| down 1024x3072 | 3.40 ms | 5.15 ms | 6.80 -> 5.15 ms (-24%) |
+| o 1024x2048 | 2.16 ms | 3.28 ms | 4.32 -> 3.28 ms (-24%) |
+| big 61440x1024 | 39.99 ms | 81.37 ms | 79.98 -> 81.37 ms (+2% slower) |
+
+T16 wg=576; still wins per token on all real model shapes by halving weight
+loads, conversions and barriers vs two T8 sweeps. Integrated `matmul_q8_t16`
+with dispatch: remainder >= 13 uses T16 (13-15 ride it with slack; activation
+buffer padding `n+4` covers the slack), 5-12 uses T8, then T4/T2/T1. Verified
+GPU vs CPU: 13 tokens GPU 0.057994 vs CPU 0.057993; 16 tokens
+0.041174 vs CPU 0.041173; 17 tokens 0.066217 vs CPU 0.066216. Warm timings:
+3 tokens 209.9 ms; 13 tokens 634.5 ms; 16 tokens 699.0 -> 651.9 ms; 17 tokens
+834.7 -> 791.4 ms. Verbose profile at 16 tokens: matmul 572.6/573.5 ms
+(was 614.5/615.5), attention 39.6/39.9, qk_norm_rope 21.1/21.5, rmsnorm
+4.8/4.9, swiglu 6.4/6.7.
 
 ## Sources
 

@@ -314,10 +314,97 @@ __kernel void matmul_q8_t8(__global const uint4 *LO,
     }
 }
 
+// Sixteen tokens per weight sweep for the 16-token benchmark and 13-16 token
+// tails. XL is 2 KiB of local memory; each of the four warps stages four tokens.
+#define CHUNK16(QA, QB, QC, QD, C) do { \
+    const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)) * sc; \
+    float4 p; \
+    p = XL[(C)];       FMA4T(acc0, w, p); \
+    p = XL[8 + (C)];   FMA4T(acc1, w, p); \
+    p = XL[16 + (C)];  FMA4T(acc2, w, p); \
+    p = XL[24 + (C)];  FMA4T(acc3, w, p); \
+    p = XL[32 + (C)];  FMA4T(acc4, w, p); \
+    p = XL[40 + (C)];  FMA4T(acc5, w, p); \
+    p = XL[48 + (C)];  FMA4T(acc6, w, p); \
+    p = XL[56 + (C)];  FMA4T(acc7, w, p); \
+    p = XL[64 + (C)];  FMA4T(acc8, w, p); \
+    p = XL[72 + (C)];  FMA4T(acc9, w, p); \
+    p = XL[80 + (C)];  FMA4T(acc10, w, p); \
+    p = XL[88 + (C)];  FMA4T(acc11, w, p); \
+    p = XL[96 + (C)];  FMA4T(acc12, w, p); \
+    p = XL[104 + (C)]; FMA4T(acc13, w, p); \
+    p = XL[112 + (C)]; FMA4T(acc14, w, p); \
+    p = XL[120 + (C)]; FMA4T(acc15, w, p); \
+} while (0)
+
+__kernel void matmul_q8_t16(__global const uint4 *LO,
+                            __global const uint4 *HI,
+                            __global const float *ST,
+                            __global const float *x,
+                            __global float *y,
+                            int rows,
+                            int nblk,
+                            int tok_off,
+                            int x_stride,
+                            int add_res) {
+    const int lid = (int)get_local_id(0);
+    const int gid = (int)get_global_id(0);
+    const int row = gid < rows ? gid : rows - 1;
+    const int lane = row & 31;
+    __local float4 XL[128];
+    __local float *XLS = (__local float *)XL;
+    const int wb = (row >> 5) * nblk * 32 + lane;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    float acc8 = 0.0f, acc9 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    float acc12 = 0.0f, acc13 = 0.0f, acc14 = 0.0f, acc15 = 0.0f;
+    const int warp = lid >> 5;
+    const int jj = lid & 31;
+    for (int cb = 0; cb < nblk; ++cb) {
+        const size_t xb = (size_t)(tok_off + warp) * x_stride
+                        + (size_t)(cb << 5) + jj;
+        XLS[(warp + 0) * 32 + jj] = x[xb];
+        XLS[(warp + 4) * 32 + jj] = x[xb + 4 * (size_t)x_stride];
+        XLS[(warp + 8) * 32 + jj] = x[xb + 8 * (size_t)x_stride];
+        XLS[(warp + 12) * 32 + jj] = x[xb + 12 * (size_t)x_stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int o = wb + cb * 32;
+        const float sc = ST[wb + cb * 32];
+        {
+            const char16 q0 = as_char16(LO[o]);
+            CHUNK16(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+            CHUNK16(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+            CHUNK16(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+            CHUNK16(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        }
+        {
+            const char16 q1 = as_char16(HI[o]);
+            CHUNK16(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+            CHUNK16(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+            CHUNK16(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+            CHUNK16(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (gid < rows) {
+        const size_t y0 = (size_t)tok_off * rows + gid;
+#define WR16(K, ACC) do { \
+        const size_t yy = y0 + (size_t)(K) * rows; \
+        y[yy] = add_res ? y[yy] + (ACC) : (ACC); \
+    } while (0)
+        WR16(0, acc0);   WR16(1, acc1);   WR16(2, acc2);   WR16(3, acc3);
+        WR16(4, acc4);   WR16(5, acc5);   WR16(6, acc6);   WR16(7, acc7);
+        WR16(8, acc8);   WR16(9, acc9);   WR16(10, acc10); WR16(11, acc11);
+        WR16(12, acc12); WR16(13, acc13); WR16(14, acc14); WR16(15, acc15);
+#undef WR16
+    }
+}
+
 // There is no three-token kernel: this driver's shader translator rejects that
 // shape outright, whatever it contains. A three-token remainder runs on the
-// four-slot kernel with one slack token, and 5-7 tokens run on the eight-slot
-// kernel, which costs a few per cent of ALU and no extra memory traffic.
+// four-slot kernel with one slack token; 5-7 tokens run on the eight-slot
+// kernel and 13-15 on the sixteen-slot kernel, which costs a few per cent of
+// ALU and no extra memory traffic.
 
 // x[t] = dequant(token_embd[tokens[t]]), one work-group per token.
 __kernel void embed_q8(__global const uchar *LO,

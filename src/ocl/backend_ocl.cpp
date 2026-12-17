@@ -148,6 +148,7 @@ struct Engine {
     cl_kernel k_t2 = nullptr;
     cl_kernel k_t4 = nullptr;
     cl_kernel k_t8 = nullptr;
+    cl_kernel k_t16 = nullptr;
     cl_kernel k_hnr = nullptr;
     cl_kernel k_attn = nullptr;
     cl_kernel k_swiglu = nullptr;
@@ -165,7 +166,7 @@ struct Engine {
     std::map<std::string, double> prof;  // per-kernel device ms, verbose only
 
     ~Engine() {
-        cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4, k_t8,
+        cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4, k_t8, k_t16,
                           k_hnr, k_attn, k_swiglu, k_l2};
         for (cl_kernel k : ks) {
             if (k) clReleaseKernel(k);
@@ -219,6 +220,7 @@ struct Engine {
         k_t2 = make_kernel("matmul_q8_t2");
         k_t4 = make_kernel("matmul_q8_t4");
         k_t8 = make_kernel("matmul_q8_t8");
+        k_t16 = make_kernel("matmul_q8_t16");
         k_hnr = make_kernel("qk_norm_rope");
         k_attn = make_kernel("attention");
         k_swiglu = make_kernel("swiglu");
@@ -591,7 +593,10 @@ struct Engine {
                 // 3 tokens ride the four-slot kernel with one slack token.
                 cl_kernel k;
                 int nt;
-                if (rem > 4) {
+                if (rem >= 13) {
+                    k = k_t16;
+                    nt = 16;
+                } else if (rem > 4) {
                     k = k_t8;
                     nt = 8;
                 } else if (rem == 1) {
