@@ -457,14 +457,25 @@ __kernel void rmsnorm(__global const float *x,
     const int lid = get_local_id(0);
     const int ls = get_local_size(0);
     __global const float *xr = x + (size_t)(in_base + r) * n;
+    __global const float4 *x4 = (const __global float4 *)xr;
+    __global const float4 *w4 = (const __global float4 *)w;
+    __global float4 *o4 = (__global float4 *)(out + (size_t)(out_base + r) * n);
     __local float red[256];
+    const int n4 = n >> 2;
     float ss = 0.0f;
-    for (int c = lid; c < n; c += ls) ss += xr[c] * xr[c];
+    for (int c = lid; c < n4; c += ls) {
+        const float4 v = x4[c];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
     red[lid] = ss;
     block_reduce(red, lid, ls);
     const float inv = rsqrt(red[0] / (float)n + eps);
-    __global float *orow = out + (size_t)(out_base + r) * n;
-    for (int c = lid; c < n; c += ls) orow[c] = xr[c] * inv * w[c];
+    for (int c = lid; c < n4; c += ls) {
+        const float4 v = x4[c];
+        const float4 wv = w4[c];
+        o4[c] = (float4)(v.x * inv * wv.x, v.y * inv * wv.y,
+                         v.z * inv * wv.z, v.w * inv * wv.w);
+    }
 }
 
 // Per-head RMSNorm followed by NeoX-style RoPE for Q and K together.
@@ -635,14 +646,20 @@ __kernel void attention(__global const float *qkv,
 
 // gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.
 __kernel void swiglu(__global float *gu, int n, int ff) {
-    const int total = n * ff;
+    const int ff4 = ff >> 2;
+    const int total = n * ff4;
     const int i = (int)get_global_id(0);
     if (i >= total) return;
-    const int t = i / ff;
-    const int c = i - t * ff;
-    __global float *base = gu + (size_t)t * 2 * (size_t)ff;
-    const float g = base[c];
-    base[c] = (g / (1.0f + exp(-g))) * base[ff + c];
+    const int t = i / ff4;
+    const int c = i - t * ff4;
+    __global float4 *b4 =
+        (__global float4 *)(gu + (size_t)t * 2 * (size_t)ff);
+    const float4 g = b4[c];
+    const float4 u = b4[ff4 + c];
+    b4[c] = (float4)((g.x / (1.0f + exp(-g.x))) * u.x,
+                     (g.y / (1.0f + exp(-g.y))) * u.y,
+                     (g.z / (1.0f + exp(-g.z))) * u.z,
+                     (g.w / (1.0f + exp(-g.w))) * u.w);
 }
 
 __kernel void l2norm(__global float *v, int n) {

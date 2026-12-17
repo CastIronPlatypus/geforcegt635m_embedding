@@ -705,7 +705,7 @@ struct Engine {
 
             // Combined gate+up projection, then in-place SwiGLU on the gate half.
             matmul_tokens(L.gu, h, gu, E, 0);
-            int gtotal = n * FF;
+            int gtotal = n * (FF >> 2);
             check(clSetKernelArg(k_swiglu, 0, sizeof(cl_mem), &gu), "arg swiglu gu");
             check(clSetKernelArg(k_swiglu, 1, sizeof(int), &n), "arg swiglu n");
             check(clSetKernelArg(k_swiglu, 2, sizeof(int), &FF), "arg swiglu ff");

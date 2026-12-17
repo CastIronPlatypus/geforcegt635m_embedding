@@ -78,14 +78,14 @@ targets that, so this repo implements the model directly.
    | "hello world" (3 tokens) | 0.20 s | 1.30 s |
    | 16-token input | 0.59 s | 6.84 s |
 
-   Warm timings: 3 tokens 199.0 ms; 16 tokens 590.1 ms; 17 tokens
-   724.7 ms; 13 tokens 584.0 ms; 1 token 142.5 ms; 5 tokens 321.1 ms. The first call
+   Warm timings: 3 tokens 198.6 ms; 16 tokens 587.0 ms; 17 tokens
+   717.7 ms; 13 tokens 579.9 ms; 1 token 140.3 ms; 5 tokens 318.9 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
    495 MB in the tiled layout. On the 3-token call, matmul kernels take ~179 ms
-   and all other kernels ~21 ms of the ~201 ms warm time; launch gaps are hidden
+   and all other kernels ~19 ms of the ~199 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
    ~78 GMAC/s for arithmetic, and shared activation reads plus staging still

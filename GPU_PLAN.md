@@ -11,24 +11,26 @@ on the Fermi card, with no CPU compute engine.
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
 - Best warm timings (non-verbose, split LO/HI scopes + T4 four-block staging
-  + T8/T16 local256 + packed-head attention/QK-norm with shared RoPE table):
-  1 token 142.5 ms; 3 tokens 199.0 ms; 5 tokens 321.1 ms; 13 tokens 584.0 ms;
-  16 tokens 590.1 ms; 17 tokens 724.7 ms. CPU: 1.30 s (3 tokens), 6.84 s
+  + T8/T16 local256 + packed-head attention/QK-norm with shared RoPE table
+  + float4 RMSNorm/SwiGLU):
+  1 token 140.3 ms; 3 tokens 198.6 ms; 5 tokens 318.9 ms; 13 tokens 579.9 ms;
+  16 tokens 587.0 ms; 17 tokens 717.7 ms. CPU: 1.30 s (3 tokens), 6.84 s
   (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
   3337 ms (now 4.1x faster at 3 tokens, 5.7x at 16 tokens).
 - Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
   7, 9, 12, 13, 16, 17). Current fingerprints: 1 -0.117136, 3 0.045633,
-  5 -0.077822 (CPU -0.077822), 12/13 0.057992 (CPU 0.057993), 16 0.041175
-  (CPU 0.041173, 2e-6), 17 0.066217 (CPU 0.066216). All matmul paths
-  t1/t2/t4/t8/t16 are covered.
+  5 -0.077821 (CPU -0.077822, 1e-6), 12 0.057992 (CPU 0.057993, 1e-6),
+  16 0.041175 (CPU 0.041173, 2e-6), 17 0.066217 (CPU 0.066216, 1e-6).
+  All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~179 ms of the ~201 ms 3-token call and
-  ~539 ms of the 591 ms 16-token call; shared activation reads and
+  user. Main wall: matmul is still ~179 ms of the ~199 ms 3-token call and
+  ~538 ms of the 587 ms 16-token call; shared activation reads and
   register-limited occupancy remain the largest part. Weight stream itself is
   near bandwidth floor (~55 ms per sweep).
 - Rejected: 2-way split-K; T16 multi-block staging (2/4 blocks per barrier);
   T4 local256; T8 four-block staging; T16 local512; QK-norm at local32 alone
-  (28.7 ms); 8-head attention/QK packing (slightly worse than 4-head).
+  (28.7 ms); 8-head attention/QK packing; two-row-per-lane T8 (wg 512,
+  no speedup per sweep, slower than T16 for 16 tokens).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
   (2) further shared-load/occupancy work; (3) 4-bit weights if bandwidth
   stays the wall. See Experiment log and bead qsx.
@@ -720,6 +722,23 @@ pow/cos/sin per token/head group. 16-token qk_norm_rope 15.5 -> 13.1-13.3 ms;
 warm 3 tokens 199.0 ms, 16 tokens 590.1 ms, 17 tokens 724.7 ms. Fingerprints
 unchanged: 1 -0.117136, 3 0.045633, 5 -0.077822, 16 0.041175, 17 0.066217.
 Attention 18.6 ms, matmul 538.7 ms.
+
+Two-row-per-lane T8 prototype (`gemm_t8_r2`, 8 tokens x 2 rows/thread, grid
+rows/2, local XL[64]): qbench L256 gu 5.07 ms, qkv 3.71, down 4.40, o 3.37,
+big 40.31 (vs T8 R1 L256 5.17/3.90/3.34/2.35/40.52). It roughly matches T8
+per sweep (wg drops 800 -> 512 and the second weight stream cancels the halved
+shared loads) and two sweeps are slower than T16 L256 (16.28 vs 17.62 ms on
+gu; down/o much worse from only 2 workgroups). Rejected.
+
+RMSNorm and SwiGLU vectorized to float4 (RMSNorm: each thread sums/writes
+float4 chunks, host unchanged local128; SwiGLU: float4 gate/up pairs, host
+grid n*ff/4). Verified fingerprints: 1 -0.117136, 3 0.045633, 5 -0.077821
+(CPU -0.077822, 1e-6), 12 0.057992 (CPU 0.057993), 16 0.041175 (CPU
+0.041173, 2e-6), 17 0.066217 (CPU 0.066216). 16-token verbose: swiglu
+6.5 -> 3.8 ms, rmsnorm 4.7 -> 4.1 ms, matmul 538.3, attention 18.4,
+qk_norm_rope 13.3. Warm timings: 1 token 140.3 ms; 3 tokens 198.6 ms;
+5 tokens 318.9 ms; 13 tokens 579.9 ms; 16 tokens 587.0 ms; 17 tokens
+717.7 ms.
 
 ## Sources
 
