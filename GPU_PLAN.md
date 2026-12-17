@@ -14,11 +14,11 @@ on the Fermi card, with no CPU compute engine.
   + T8/T16 local256 + packed-head attention/QK-norm with shared RoPE table
   + float4 RMSNorm/SwiGLU + GQA tiled attention for n>=32):
   1 token 140.3 ms; 3 tokens 198.6 ms; 5 tokens 318.9 ms; 13 tokens 579.9 ms;
-  16 tokens 587.0 ms; 17 tokens 717.7 ms; 32 tokens 1161.4 ms; 1024 tokens
-  54.73 s (18.7 tok/s). CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
+  16 tokens 550.1 ms; 17 tokens 680.5 ms; 32 tokens 1089.7 ms; 1024 tokens
+  49.91 s (20.5 tok/s). CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
   before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 4.1x
-  faster at 3 tokens, 5.7x at 16 tokens). 1024-token baseline before tiled
-  attention was 269.4 s; now 4.9x faster.
+  faster at 3 tokens, 6.1x at 16 tokens). 1024-token baseline before tiled
+  attention was 269.4 s; now 5.4x faster.
 - Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
   7, 9, 12, 13, 16, 17, 32). Current fingerprints: 1 -0.117136, 3 0.045633,
   5 -0.077821 (CPU -0.077822, 1e-6), 12 0.057992 (CPU 0.057993, 1e-6),
@@ -26,21 +26,23 @@ on the Fermi card, with no CPU compute engine.
   32 0.149735 (CPU 0.149734, 1e-6), 1024 0.165392 (old tiled 0.165390).
   All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall at 1024 tokens: matmul 34.43 s (63% of verbose 64.1 s;
-  non-verbose total 54.7 s), attention 17.66 s (32%), qk_norm_rope 0.66 s,
+  user. Main wall at 1024 tokens: matmul 32.22 s (64% of verbose 59.9 s;
+  non-verbose total 49.9 s), attention 15.06 s (30%), qk_norm_rope 0.66 s,
   swiglu 0.17 s, rmsnorm 0.07 s. Matmul shared activation reads and
   register-limited occupancy remain the largest part; attention shared K/V
-  loads, barriers and reduction/softmax loops remain.
+  loads, barriers and reduction/softmax loops remain. Program build is now
+  ~0.48 s (up from ~30 ms) because the T16 kernel unrolls eight K blocks.
 - Rejected: 2-way split-K; T16 multi-block staging (2/4 blocks per barrier);
   T4 local256; T8 four-block staging; T16 local512; QK-norm at local32 alone
   (28.7 ms); 8-head attention/QK packing; two-row-per-lane T8 (wg 512,
   no speedup per sweep, slower than T16 for 16 tokens); GQA tiled attention
-  with BK4 (56.0 ms at n=256 vs 42.8 ms with BK8).
+  with BK4 (56.0 ms at n=256 vs 42.8 ms with BK8); attention score-on-the-fly
+  without the score barrier (42.7 ms vs 38.4 ms); attention K/V register
+  prefetch (41.3 ms vs 37.3 ms); T16 p16v staging (mixed, ~1% overall).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) matmul T16 multi-block staging at local256 / register cuts for more
-  occupancy; (3) attention remove one softmax barrier via shared m slot,
-  scalar transposed K/V layout, prefetch next K/V tile; (4) 4-bit weights if
-  bandwidth stays the wall. See Experiment log and bead qsx.
+  (2) matmul register cuts for more occupancy / further staging work;
+  (3) attention reduction layout/vector loads; (4) 4-bit weights if bandwidth
+  stays the wall. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -765,6 +767,29 @@ n>=32 && H==2*HK and grid tiles*HK*512. Verified n=32 GPU 0.149735 vs CPU
 (attention 17.66 s, matmul 34.43 s, qk 0.663 s, rmsnorm 0.074 s, swiglu
 0.166 s); non-verbose 1024 total 54.73 s (18.7 tok/s). Warm 32 tokens
 1161.4 ms. 16-token fingerprint unchanged 0.041175.
+
+T16 staging rewrite: XL[1024] float4 (16 KiB) holds eight 32-value K blocks
+for all sixteen tokens; local size 512 (16 warps), each warp stages one token
+with two float4 loads/stores, one barrier pair per eight K blocks. qbench
+prototype at L512: p8v gu 8.19, qkv 5.87, down 4.61, o 3.37, big 71.87 ms vs
+base L256 8.66/6.18/4.89/3.69/77.87. Integrated into `matmul_q8_t16` with
+host local size 512. First attempt had a macro bug (CHUNK16 lacked the block
+offset), which made the compiler hoist all 512 activation floats into private
+memory (priv=2256 bytes) and produce wrong output; fixed by passing OFF.
+Verified fingerprints 16 0.041175, 17 0.066217, 32 0.149735, 1024 0.165392.
+Warm timings: 16 tokens 587.0 -> 550.1 ms; 17 tokens 717.7 -> 680.5 ms;
+32 tokens 1161.4 -> 1089.7 ms; 1024 non-verbose 54.73 -> 52.42 s; 1024
+verbose matmul 34.43 -> 32.19 s. Program build rose to ~0.48 s from the
+unrolled eight-block code.
+
+Attention barrier/layout rewrite: running max moved to shared memory so the
+exp lanes compute it without the extra barrier (n=256 attnbench 42.8 ->
+38.36 ms), and K/V stored as four scalar planes for conflict-free shared
+loads (38.36 -> 37.25 ms). Integrated into `attention_tiled`. Fixed a bug
+where only lane 0 wrote the new max (head B needed lane 16). Verified n=32
+GPU 0.149735 vs CPU 0.149734; n=1024 fingerprint 0.165392. 1024 verbose:
+attention 17.66 -> 15.06 s, matmul 32.22 s, qk 0.663 s, rmsnorm 0.074 s,
+swiglu 0.166 s; non-verbose total 49.91 s (20.5 tok/s).
 
 ## Sources
 

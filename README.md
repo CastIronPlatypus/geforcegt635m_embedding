@@ -48,8 +48,9 @@ targets that, so this repo implements the model directly.
    because this driver's shader translator rejects three-accumulator shapes).
    The multi-token kernels walk one 4-weight chunk at a time and stage each
    32-value activation block in a fixed local buffer. T4 stages four K blocks
-   per barrier at local size 128; T8 and T16 use 256-thread workgroups so one
-   staged block and one barrier pair serve more output rows.
+   per barrier at local size 128; T8 uses 256-thread workgroups; T16 uses a
+   512-thread workgroup and stages eight K blocks (16 KiB of local memory) per
+   barrier, with each warp staging one token using two float4 loads/stores.
    Low and high weight halves are loaded in separate scopes to keep register
    pressure low. For short inputs, attention and QK-norm/RoPE pack four heads
    of one token into each 128-thread workgroup (one 32-lane warp per head);
@@ -81,22 +82,22 @@ targets that, so this repo implements the model directly.
    |---|---|---|
    | "hello world" (3 tokens) | 0.20 s | 1.30 s |
    | 16-token input | 0.59 s | 6.84 s |
-   | 1024-token input | 54.7 s | - |
+   | 1024-token input | 49.9 s | - |
 
-   Warm timings: 3 tokens 198.6 ms; 16 tokens 587.0 ms; 17 tokens
-   717.7 ms; 13 tokens 579.9 ms; 1 token 140.3 ms; 5 tokens 318.9 ms;
-   32 tokens 1161.4 ms; 1024 tokens 54.73 s (18.7 tok/s, down from 269.4 s
+   Warm timings: 3 tokens 198.6 ms; 16 tokens 550.1 ms; 17 tokens
+   680.5 ms; 13 tokens 579.9 ms; 1 token 140.3 ms; 5 tokens 318.9 ms;
+   32 tokens 1089.7 ms; 1024 tokens 49.91 s (20.5 tok/s, down from 269.4 s
    before tiled attention). The first call in a process also pays the one-time
-   load: program build ~30 ms plus weight repack/upload ~1.0 s. Two repeated
+   load: program build ~0.48 s plus weight repack/upload ~1.0 s. Two repeated
    runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
    495 MB in the tiled layout. On the 3-token call, matmul kernels take ~179 ms
    and all other kernels ~19 ms of the ~199 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). At 1024 tokens, verbose
-   stage times are matmul 34.43 s, attention 17.66 s, qk_norm_rope 0.66 s,
-   swiglu 0.17 s, rmsnorm 0.07 s (verbose adds ~9 s of drain overhead; the
-   non-verbose total is 54.7 s). Measured ceilings:
+   stage times are matmul 32.22 s, attention 15.06 s, qk_norm_rope 0.66 s,
+   swiglu 0.17 s, rmsnorm 0.07 s (verbose adds ~10 s of drain overhead; the
+   non-verbose total is 49.9 s). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
    ~78 GMAC/s for arithmetic, and shared activation reads plus staging still
    cost most of the matmul time. `GPU_PLAN.md` records the research, the

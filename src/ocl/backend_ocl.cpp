@@ -625,7 +625,7 @@ struct Engine {
                 check(clSetKernelArg(k, 8, sizeof(int), &x_stride), "arg mm x_stride");
                 check(clSetKernelArg(k, 9, sizeof(int), &add_res), "arg mm add_res");
                 const size_t mm_local =
-                    (k == k_t8 || k == k_t16) ? kMmLocalWide : kMmLocal;
+                    k == k_t16 ? 512 : (k == k_t8 ? kMmLocalWide : kMmLocal);
                 const size_t mm_global =
                     ((static_cast<size_t>(w.rows) + mm_local - 1) / mm_local) * mm_local;
                 run(k, mm_global, mm_local, "matmul_q8");

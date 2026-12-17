@@ -321,27 +321,46 @@ __kernel void matmul_q8_t8(__global const uint4 *LO,
 }
 
 // Sixteen tokens per weight sweep for the 16-token benchmark and 13-16 token
-// tails. XL is 2 KiB of local memory; at local size 256 each of the eight warps
-// stages two tokens.
-#define CHUNK16(QA, QB, QC, QD, C) do { \
+// tails. XL is 16 KiB of local memory holding eight 32-value K blocks for all
+// sixteen tokens; at local size 512 each of the sixteen warps stages one token
+// with two float4 loads/stores, and one barrier pair serves eight K blocks.
+#define CHUNK16(QA, QB, QC, QD, C, O) do { \
     const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)) * sc; \
     float4 p; \
-    p = XL[(C)];       FMA4T(acc0, w, p); \
-    p = XL[8 + (C)];   FMA4T(acc1, w, p); \
-    p = XL[16 + (C)];  FMA4T(acc2, w, p); \
-    p = XL[24 + (C)];  FMA4T(acc3, w, p); \
-    p = XL[32 + (C)];  FMA4T(acc4, w, p); \
-    p = XL[40 + (C)];  FMA4T(acc5, w, p); \
-    p = XL[48 + (C)];  FMA4T(acc6, w, p); \
-    p = XL[56 + (C)];  FMA4T(acc7, w, p); \
-    p = XL[64 + (C)];  FMA4T(acc8, w, p); \
-    p = XL[72 + (C)];  FMA4T(acc9, w, p); \
-    p = XL[80 + (C)];  FMA4T(acc10, w, p); \
-    p = XL[88 + (C)];  FMA4T(acc11, w, p); \
-    p = XL[96 + (C)];  FMA4T(acc12, w, p); \
-    p = XL[104 + (C)]; FMA4T(acc13, w, p); \
-    p = XL[112 + (C)]; FMA4T(acc14, w, p); \
-    p = XL[120 + (C)]; FMA4T(acc15, w, p); \
+    p = XL[(O) + (C)];       FMA4T(acc0, w, p); \
+    p = XL[(O) + 8 + (C)];   FMA4T(acc1, w, p); \
+    p = XL[(O) + 16 + (C)];  FMA4T(acc2, w, p); \
+    p = XL[(O) + 24 + (C)];  FMA4T(acc3, w, p); \
+    p = XL[(O) + 32 + (C)];  FMA4T(acc4, w, p); \
+    p = XL[(O) + 40 + (C)];  FMA4T(acc5, w, p); \
+    p = XL[(O) + 48 + (C)];  FMA4T(acc6, w, p); \
+    p = XL[(O) + 56 + (C)];  FMA4T(acc7, w, p); \
+    p = XL[(O) + 64 + (C)];  FMA4T(acc8, w, p); \
+    p = XL[(O) + 72 + (C)];  FMA4T(acc9, w, p); \
+    p = XL[(O) + 80 + (C)];  FMA4T(acc10, w, p); \
+    p = XL[(O) + 88 + (C)];  FMA4T(acc11, w, p); \
+    p = XL[(O) + 96 + (C)];  FMA4T(acc12, w, p); \
+    p = XL[(O) + 104 + (C)]; FMA4T(acc13, w, p); \
+    p = XL[(O) + 112 + (C)]; FMA4T(acc14, w, p); \
+    p = XL[(O) + 120 + (C)]; FMA4T(acc15, w, p); \
+} while (0)
+
+#define COMPUTE_BLOCK16(OFF, O) do { \
+    const float sc = ST[O]; \
+    { \
+        const char16 q0 = as_char16(LO[O]); \
+        CHUNK16(q0.s0, q0.s1, q0.s2, q0.s3, 0, OFF); \
+        CHUNK16(q0.s4, q0.s5, q0.s6, q0.s7, 1, OFF); \
+        CHUNK16(q0.s8, q0.s9, q0.sa, q0.sb, 2, OFF); \
+        CHUNK16(q0.sc, q0.sd, q0.se, q0.sf, 3, OFF); \
+    } \
+    { \
+        const char16 q1 = as_char16(HI[O]); \
+        CHUNK16(q1.s0, q1.s1, q1.s2, q1.s3, 4, OFF); \
+        CHUNK16(q1.s4, q1.s5, q1.s6, q1.s7, 5, OFF); \
+        CHUNK16(q1.s8, q1.s9, q1.sa, q1.sb, 6, OFF); \
+        CHUNK16(q1.sc, q1.sd, q1.se, q1.sf, 7, OFF); \
+    } \
 } while (0)
 
 __kernel void matmul_q8_t16(__global const uint4 *LO,
@@ -358,8 +377,10 @@ __kernel void matmul_q8_t16(__global const uint4 *LO,
     const int gid = (int)get_global_id(0);
     const int row = gid < rows ? gid : rows - 1;
     const int lane = row & 31;
-    __local float4 XL[128];
-    __local float *XLS = (__local float *)XL;
+    __local float4 XL[1024];
+    const __global float4 *x4 =
+        (const __global float4 *)(x + (size_t)tok_off * x_stride);
+    const int xs4 = x_stride >> 2;
     const int wb = (row >> 5) * nblk * 32 + lane;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
@@ -367,28 +388,23 @@ __kernel void matmul_q8_t16(__global const uint4 *LO,
     float acc12 = 0.0f, acc13 = 0.0f, acc14 = 0.0f, acc15 = 0.0f;
     const int warp = lid >> 5;
     const int jj = lid & 31;
-    for (int cb = 0; cb < nblk; ++cb) {
-        const size_t xb = (size_t)(tok_off + warp) * x_stride
-                        + (size_t)(cb << 5) + jj;
-        XLS[warp * 32 + jj] = x[xb];
-        XLS[(warp + 8) * 32 + jj] = x[xb + 8 * (size_t)x_stride];
+    for (int cb = 0; cb < nblk; cb += 8) {
+        for (int q = 0; q < 2; ++q) {
+            const int f = (q << 5) + jj;
+            const int b = f >> 3;
+            const int c = f & 7;
+            XL[(b * 16 + warp) * 8 + c] =
+                x4[(size_t)warp * xs4 + (cb << 3) + f];
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
-        const int o = wb + cb * 32;
-        const float sc = ST[wb + cb * 32];
-        {
-            const char16 q0 = as_char16(LO[o]);
-            CHUNK16(q0.s0, q0.s1, q0.s2, q0.s3, 0);
-            CHUNK16(q0.s4, q0.s5, q0.s6, q0.s7, 1);
-            CHUNK16(q0.s8, q0.s9, q0.sa, q0.sb, 2);
-            CHUNK16(q0.sc, q0.sd, q0.se, q0.sf, 3);
-        }
-        {
-            const char16 q1 = as_char16(HI[o]);
-            CHUNK16(q1.s0, q1.s1, q1.s2, q1.s3, 4);
-            CHUNK16(q1.s4, q1.s5, q1.s6, q1.s7, 5);
-            CHUNK16(q1.s8, q1.s9, q1.sa, q1.sb, 6);
-            CHUNK16(q1.sc, q1.sd, q1.se, q1.sf, 7);
-        }
+        COMPUTE_BLOCK16(0, wb + (cb + 0) * 32);
+        COMPUTE_BLOCK16(128, wb + (cb + 1) * 32);
+        COMPUTE_BLOCK16(256, wb + (cb + 2) * 32);
+        COMPUTE_BLOCK16(384, wb + (cb + 3) * 32);
+        COMPUTE_BLOCK16(512, wb + (cb + 4) * 32);
+        COMPUTE_BLOCK16(640, wb + (cb + 5) * 32);
+        COMPUTE_BLOCK16(768, wb + (cb + 6) * 32);
+        COMPUTE_BLOCK16(896, wb + (cb + 7) * 32);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (gid < rows) {
@@ -648,6 +664,9 @@ __kernel void attention(__global const float *qkv,
 // (512 threads): warp w owns query token tile*16+w, and each warp handles both
 // query heads of one GQA pair so the shared 8-key K/V tile serves 32
 // query-heads. Online softmax keeps two float4 output accumulators per lane.
+// K/V are stored transposed as four scalar planes for conflict-free shared
+// loads; the running max lives in shared memory so exp lanes compute it
+// without an extra barrier.
 __kernel void attention_tiled(__global const float *qkv,
                                   __global float *out,
                                   int n, int H, int HK, int D,
@@ -664,15 +683,15 @@ __kernel void attention_tiled(__global const float *qkv,
     const int hhA = kvh * (H / HK);
     const int hhB = hhA + 1;
     const float scale = rsqrt((float)D);
-    __local float4 Kt[BK * 32];
-    __local float4 Vt[BK * 32];
+    __local float Kt[4 * BK * 32];
+    __local float Vt[4 * BK * 32];
     __local float red[BQ * 2 * 32 * 9];
-    __local float sw[BQ * 2 * 9];
+    __local float sw[BQ * 2 * 11];
     __local float part[BQ * 32];
     __local float *rwA = red + (warp * 2) * 32 * 9;
     __local float *rwB = red + (warp * 2 + 1) * 32 * 9;
-    __local float *swA = sw + (warp * 2) * 9;
-    __local float *swB = sw + (warp * 2 + 1) * 9;
+    __local float *swA = sw + (warp * 2) * 11;
+    __local float *swB = sw + (warp * 2 + 1) * 11;
     __local float *pw = part + warp * 32;
     float4 qA = (float4)0, qB = (float4)0;
     if (i < n) {
@@ -684,7 +703,8 @@ __kernel void attention_tiled(__global const float *qkv,
         qB = qb4[lane];
     }
     float4 accA = (float4)0, accB = (float4)0;
-    float mA = -1e30f, sA = 0.0f, mB = -1e30f, sB = 0.0f;
+    float sA = 0.0f, sB = 0.0f;
+    if (i < n && lane == 0) { swA[9] = -1e30f; swB[9] = -1e30f; }
     const int max_i = (tile * BQ + BQ - 1 < n) ? tile * BQ + BQ - 1 : n - 1;
     for (int jb = 0; jb <= max_i; jb += BK) {
         if (lid < 256) {
@@ -697,7 +717,11 @@ __kernel void attention_tiled(__global const float *qkv,
                     (qkv + k_off + (size_t)j * token_stride + (size_t)kvh * D);
                 kv = k4[l];
             }
-            Kt[jj * 32 + l] = kv;
+            const int kbase = jj * 32 + l;
+            Kt[kbase] = kv.x;
+            Kt[BK * 32 + kbase] = kv.y;
+            Kt[2 * BK * 32 + kbase] = kv.z;
+            Kt[3 * BK * 32 + kbase] = kv.w;
         } else {
             const int t = lid - 256;
             const int jj = t >> 5;
@@ -709,14 +733,19 @@ __kernel void attention_tiled(__global const float *qkv,
                     (qkv + v_off + (size_t)j * token_stride + (size_t)kvh * D);
                 vv = v4[l];
             }
-            Vt[jj * 32 + l] = vv;
+            const int vbase = jj * 32 + l;
+            Vt[vbase] = vv.x;
+            Vt[BK * 32 + vbase] = vv.y;
+            Vt[2 * BK * 32 + vbase] = vv.z;
+            Vt[3 * BK * 32 + vbase] = vv.w;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (i < n) {
             for (int jj = 0; jj < BK; ++jj) {
-                const float4 kv = Kt[jj * 32 + lane];
-                rwA[lane * 9 + jj] = qA.x * kv.x + qA.y * kv.y + qA.z * kv.z + qA.w * kv.w;
-                rwB[lane * 9 + jj] = qB.x * kv.x + qB.y * kv.y + qB.z * kv.z + qB.w * kv.w;
+                const int kb = jj * 32 + lane;
+                const float kx = Kt[kb], ky = Kt[BK * 32 + kb], kz = Kt[2 * BK * 32 + kb], kw = Kt[3 * BK * 32 + kb];
+                rwA[lane * 9 + jj] = qA.x * kx + qA.y * ky + qA.z * kz + qA.w * kw;
+                rwB[lane * 9 + jj] = qB.x * kx + qB.y * ky + qB.z * kz + qB.w * kw;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -740,27 +769,17 @@ __kernel void attention_tiled(__global const float *qkv,
             else swB[key] = sc;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (i < n && lane == 0) {
-            float mxA = mA;
-            for (int jj = 0; jj < BK; ++jj) mxA = fmax(mxA, swA[jj]);
-            float mxB = mB;
-            for (int jj = 0; jj < BK; ++jj) mxB = fmax(mxB, swB[jj]);
-            rwA[0] = mxA; rwA[1] = mA;
-            rwB[0] = mxB; rwB[1] = mB;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
         if (i < n && (lane <= 8 || (lane >= 16 && lane <= 24))) {
             const int isB = lane >= 16;
             const int idx = isB ? lane - 16 : lane;
-            const float mx = isB ? rwB[0] : rwA[0];
-            const float oldm = isB ? rwB[1] : rwA[1];
-            const float x = (idx < BK) ? ((isB ? swB[idx] : swA[idx]) - mx) : (oldm - mx);
+            __local float *swp = isB ? swB : swA;
+            const float oldm = swp[9];
+            float mx = oldm;
+            for (int jj = 0; jj < BK; ++jj) mx = fmax(mx, swp[jj]);
+            const float x = (idx < BK) ? (swp[idx] - mx) : (oldm - mx);
             const float e = exp(x);
-            if (idx < BK) {
-                if (isB) swB[idx] = e; else swA[idx] = e;
-            } else {
-                if (isB) swB[BK] = e; else swA[BK] = e;
-            }
+            if (idx < BK) swp[idx] = e; else swp[BK] = e;
+            if (idx == 0) swp[10] = mx;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (i < n && lane == 0) {
@@ -768,12 +787,12 @@ __kernel void attention_tiled(__global const float *qkv,
             float sumA = 0.0f;
             for (int jj = 0; jj < BK; ++jj) sumA += swA[jj];
             sA = sA * alphaA + sumA;
-            mA = rwA[0];
+            swA[9] = swA[10];
             const float alphaB = swB[BK];
             float sumB = 0.0f;
             for (int jj = 0; jj < BK; ++jj) sumB += swB[jj];
             sB = sB * alphaB + sumB;
-            mB = rwB[0];
+            swB[9] = swB[10];
         }
         if (i < n) {
             const float alphaA = swA[BK], alphaB = swB[BK];
@@ -781,11 +800,12 @@ __kernel void attention_tiled(__global const float *qkv,
             accB.x *= alphaB; accB.y *= alphaB; accB.z *= alphaB; accB.w *= alphaB;
             for (int jj = 0; jj < BK; ++jj) {
                 const float wA = swA[jj], wB = swB[jj];
-                const float4 vv = Vt[jj * 32 + lane];
-                accA.x = fma(vv.x, wA, accA.x); accA.y = fma(vv.y, wA, accA.y);
-                accA.z = fma(vv.z, wA, accA.z); accA.w = fma(vv.w, wA, accA.w);
-                accB.x = fma(vv.x, wB, accB.x); accB.y = fma(vv.y, wB, accB.y);
-                accB.z = fma(vv.z, wB, accB.z); accB.w = fma(vv.w, wB, accB.w);
+                const int vb = jj * 32 + lane;
+                const float vx = Vt[vb], vy = Vt[BK * 32 + vb], vz = Vt[2 * BK * 32 + vb], vw = Vt[3 * BK * 32 + vb];
+                accA.x = fma(vx, wA, accA.x); accA.y = fma(vy, wA, accA.y);
+                accA.z = fma(vz, wA, accA.z); accA.w = fma(vw, wA, accA.w);
+                accB.x = fma(vx, wB, accB.x); accB.y = fma(vy, wB, accB.y);
+                accB.z = fma(vz, wB, accB.z); accB.w = fma(vw, wB, accB.w);
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -800,7 +820,6 @@ __kernel void attention_tiled(__global const float *qkv,
         oB[lane] = (float4)(accB.x * invB, accB.y * invB, accB.z * invB, accB.w * invB);
     }
 }
-
 // gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.
 __kernel void swiglu(__global float *gu, int n, int ff) {
     const int ff4 = ff >> 2;
