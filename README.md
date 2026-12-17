@@ -51,8 +51,10 @@ targets that, so this repo implements the model directly.
    per barrier at local size 128; T8 and T16 use 256-thread workgroups so one
    staged block and one barrier pair serve more output rows.
    Low and high weight halves are loaded in separate scopes to keep register
-   pressure low. Attention uses one 32-lane warp per (token, head), with each
-   lane handling a float4 of the 128-element head dimension.
+   pressure low. Attention and QK-norm/RoPE pack four heads of one token into
+   each 128-thread workgroup (one 32-lane warp per head); each lane handles a
+   float4 of the 128-element head dimension, and attention reduces up to 16
+   keys per lane-bank in two barriers instead of a tree per key.
 
    Q, K and V weights are packed into one 4096-row matrix and run as one
    matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
@@ -73,16 +75,16 @@ targets that, so this repo implements the model directly.
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
    | "hello world" (3 tokens) | 0.20 s | 1.30 s |
-   | 16-token input | 0.62 s | 6.84 s |
+   | 16-token input | 0.59 s | 6.84 s |
 
-   Warm timings: 3 tokens 201.9 ms; 16 tokens 620.4 ms; 17 tokens
-   755.3 ms; 13 tokens 600.8 ms; 1 token 140.5 ms; 5 tokens 327.3 ms. The first call
+   Warm timings: 3 tokens 200.9 ms; 16 tokens 591.3 ms; 17 tokens
+   727.1 ms; 13 tokens 584.0 ms; 1 token 142.5 ms; 5 tokens 321.1 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 
    Breaking that down: 440M layer weights are swept per token chunk, which is
    495 MB in the tiled layout. On the 3-token call, matmul kernels take ~179 ms
-   and all other kernels ~23 ms of the ~202 ms warm time; launch gaps are hidden
+   and all other kernels ~21 ms of the ~201 ms warm time; launch gaps are hidden
    by async queueing (about 5 ms when forced to drain). Measured ceilings:
    ~9 GB/s for a pure stream (the older ~16 GB/s probe was not reproducible),
    ~78 GMAC/s for arithmetic, and shared activation reads plus staging still

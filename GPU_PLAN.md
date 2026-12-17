@@ -10,27 +10,28 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T4
-  four-block staging + T8/T16 local256):
-  1 token 140.5 ms; 3 tokens 201.9 ms; 5 tokens 327.3 ms; 13 tokens 600.8 ms;
-  16 tokens 620.4 ms; 17 tokens 755.3 ms. CPU: 1.30 s (3 tokens), 6.84 s
+- Best warm timings (non-verbose, split LO/HI scopes + T4 four-block staging
+  + T8/T16 local256 + packed-head attention/QK-norm):
+  1 token 142.5 ms; 3 tokens 200.9 ms; 5 tokens 321.1 ms; 13 tokens 584.0 ms;
+  16 tokens 591.3 ms; 17 tokens 727.1 ms. CPU: 1.30 s (3 tokens), 6.84 s
   (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
-  3337 ms (now 4.1x faster at 3 tokens, 5.4x at 16 tokens).
-- Correctness: matches CPU at 1, 2, 3, 5, 7, 9, 12, 13, 16 and 17 tokens within
-  2e-6 (fingerprints: -0.117136, 0.419834, 0.045633, 0.057994 [-0.057993 CPU],
-  0.041174, 0.066217; last-digit changes are 1e-6 or less; 5-token GPU
-  -0.077820 vs CPU -0.077822, a 2e-6 difference from weight-scale accumulation
-  order). All matmul paths t1/t2/t4/t8/t16 are covered.
+  3337 ms (now 4.1x faster at 3 tokens, 5.6x at 16 tokens).
+- Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
+  7, 9, 12, 13, 16, 17). Current fingerprints: 1 -0.117136, 3 0.045633,
+  5 -0.077822 (CPU -0.077822), 12/13 0.057992 (CPU 0.057993), 16 0.041175
+  (CPU 0.041173, 2e-6), 17 0.066217 (CPU 0.066216). All matmul paths
+  t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~179 ms of the ~202 ms 3-token call and
-  ~539 ms of the 620 ms 16-token call; shared activation reads and
+  user. Main wall: matmul is still ~179 ms of the ~201 ms 3-token call and
+  ~539 ms of the 591 ms 16-token call; shared activation reads and
   register-limited occupancy remain the largest part. Weight stream itself is
   near bandwidth floor (~55 ms per sweep).
 - Rejected: 2-way split-K; T16 multi-block staging (2/4 blocks per barrier);
-  T4 local256; T8 four-block staging; T16 local512 (mixed, worse on gu/o).
+  T4 local256; T8 four-block staging; T16 local512; QK-norm at local32 alone
+  (28.7 ms); 8-head attention/QK packing (slightly worse than 4-head).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
   (2) further shared-load/occupancy work; (3) 4-bit weights if bandwidth
-  stays the wall; (4) attention/qk_norm tuning. See Experiment log and bead qsx.
+  stays the wall. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -681,6 +682,36 @@ size. Verified fingerprints: 5 -0.077820, 13 0.057994, 16 0.041174,
 13 tokens 634.5 -> 600.8 ms; 16 tokens 651.9 -> 620.4 ms; 17 tokens
 791.4 -> 755.3 ms. Verbose 16 tokens: matmul 572.6 -> 538.9 ms, attention
 39.7, qk_norm_rope 21.0/21.3, rmsnorm 4.8/4.9, swiglu 6.5/6.7.
+
+Attention reduction rewrite: instead of a 5-barrier tree reduction per key,
+compute partial dots for up to 16 keys, store them in local red[lane*17+key]
+(bank-conflict-free stride 17), then one lane per key sums across 32 lanes.
+Two barriers per 16-key chunk instead of five per key. Host local red arg
+raised from D floats to (D/4)*17 floats. At 16 tokens attention fell 39.7 ->
+32.1 ms; 3-token attention rose 3.0 -> 3.6 ms (warm 3 tokens 201.9 -> 202.3,
+neutral); 16 tokens 620.4 -> 612.4 ms; 17 tokens 755.3 -> 746.0 ms.
+Fingerprints unchanged (1 -0.117136, 3 0.045633, 16 0.041174, 17 0.066217).
+
+QK-norm/RoPE first rewritten at local size D/4=32 with float4 lanes: slower
+(16-token qk_norm_rope 21.1 -> 28.7 ms) because one-warp workgroups hit the
+resident-block limit. Rejected that launch. Then packed heads: each 32-lane
+warp handles one head with float4 lanes, and `kQkHeads` warps share a
+workgroup (same barriers). Attention similarly packs `kAttnHeads` heads of the
+same token per workgroup (same barrier sequence; local scores/red per warp).
+Tested 4 vs 8 heads:
+
+| stage (16 tokens) | before packing | 4 heads | 8 heads |
+|---|---|---|---|
+| attention | 32.1 ms | 18.3-18.6 ms | 20.8 ms |
+| qk_norm_rope | 21.1 ms | 15.5-15.7 ms | 16.2 ms |
+
+Kept `kQkHeads=4`, `kAttnHeads=4` (local size 128). New fingerprints: 5
+-0.077822 (matches CPU -0.077822), 12/13 0.057992 (CPU 0.057993, 1e-6),
+16 0.041175 (CPU 0.041173, 2e-6), 1 -0.117136, 3 0.045633, 17 0.066217.
+Warm timings: 1 token 142.5 ms; 3 tokens 200.9 ms; 5 tokens 321.1 ms;
+13 tokens 584.0 ms; 16 tokens 591.3 ms; 17 tokens 727.1 ms. Verbose 16
+tokens: matmul 538.8 ms, attention 18.3 ms, qk_norm_rope 15.5/15.6 ms,
+rmsnorm 4.7 ms, swiglu 6.5 ms.
 
 ## Sources
 

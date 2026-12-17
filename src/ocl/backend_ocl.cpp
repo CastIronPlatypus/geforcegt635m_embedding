@@ -41,6 +41,8 @@ namespace {
 // only sets scheduling granularity; 128 measured fastest on this device.
 constexpr int kMmLocal = 128;
 constexpr int kMmLocalWide = 256;
+constexpr int kQkHeads = 4;
+constexpr int kAttnHeads = 4;
 constexpr int kEmbedLocal = 128;
 
 void check(cl_int e, const char *what) {
@@ -658,12 +660,15 @@ struct Engine {
             int token_stride = qkv_dim;
             check(clSetKernelArg(k_hnr, 8, sizeof(int), &token_stride), "arg qk stride");
             check(clSetKernelArg(k_hnr, 9, sizeof(int), &k_off), "arg qk k_off");
-            run(k_hnr, static_cast<size_t>(n) * (H + HK) * static_cast<size_t>(D),
-                static_cast<size_t>(D), "qk_norm_rope");
+            const size_t hnr_local = static_cast<size_t>(D / 4) * kQkHeads;
+            const size_t hnr_groups =
+                static_cast<size_t>(n) * static_cast<size_t>((H + HK) / kQkHeads);
+            run(k_hnr, hnr_groups * hnr_local, hnr_local, "qk_norm_rope");
 
             // Attention over the combined qkv slices.
             const int v_off = QD + KD;
-            const size_t scores_mem = static_cast<size_t>(n) * sizeof(float);
+            const size_t scores_mem =
+                static_cast<size_t>(kAttnHeads) * static_cast<size_t>(n) * sizeof(float);
             check(clSetKernelArg(k_attn, 0, sizeof(cl_mem), &qkv), "arg attn qkv");
             check(clSetKernelArg(k_attn, 1, sizeof(cl_mem), &attn), "arg attn out");
             check(clSetKernelArg(k_attn, 2, sizeof(int), &n), "arg attn n");
@@ -674,11 +679,16 @@ struct Engine {
             check(clSetKernelArg(k_attn, 7, sizeof(int), &k_off), "arg attn k_off");
             check(clSetKernelArg(k_attn, 8, sizeof(int), &v_off), "arg attn v_off");
             check(clSetKernelArg(k_attn, 9, scores_mem, nullptr), "arg attn scores");
-            check(clSetKernelArg(k_attn, 10, static_cast<size_t>(D) * sizeof(float), nullptr),
+            check(clSetKernelArg(k_attn, 10,
+                                 static_cast<size_t>(kAttnHeads) *
+                                     static_cast<size_t>(D / 4) * 17 * sizeof(float),
+                                 nullptr),
                   "arg attn red");
-            const size_t attn_local = static_cast<size_t>(D / 4);
-            run(k_attn, static_cast<size_t>(n) * H * attn_local,
-                attn_local, "attention");
+            const size_t attn_lanes = static_cast<size_t>(D / 4);
+            const size_t attn_local = attn_lanes * kAttnHeads;
+            const size_t attn_groups =
+                static_cast<size_t>(n) * static_cast<size_t>(H / kAttnHeads);
+            run(k_attn, attn_groups * attn_local, attn_local, "attention");
 
             // Output projection with the residual add in its epilogue.
             matmul_tokens(L.o, attn, x, QD, 1);

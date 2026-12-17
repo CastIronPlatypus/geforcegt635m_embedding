@@ -481,11 +481,16 @@ __kernel void qk_norm_rope(__global float *qkv,
                            int token_stride,
                            int k_off) {
     const int g = (int)get_group_id(0);
-    const int tot = H + HK;
-    const int pos = g / tot;
-    const int idx = g - pos * tot;
     const int lid = (int)get_local_id(0);
     const int ls = (int)get_local_size(0);
+    const int per_grp = ls >> 5;
+    const int lg = lid >> 5;
+    const int lane = lid & 31;
+    const int lanes = ls / per_grp;
+    const int tot = H + HK;
+    const int groups_per_tok = tot / per_grp;
+    const int pos = g / groups_per_tok;
+    const int idx = (g - pos * groups_per_tok) * per_grp + lg;
     int head, off;
     __global const float *w;
     if (idx < H) {
@@ -499,28 +504,41 @@ __kernel void qk_norm_rope(__global float *qkv,
     }
     __global float *p = qkv + (size_t)pos * token_stride + off + (size_t)head * D;
     __local float red[256];
-    float ss = 0.0f;
-    for (int c = lid; c < D; c += ls) ss += p[c] * p[c];
-    red[lid] = ss;
-    block_reduce(red, lid, ls);
-    const float inv = rsqrt(red[0] / (float)D + eps);
-    for (int c = lid; c < D; c += ls) p[c] = p[c] * inv * w[c];
+    __global float4 *p4 = (__global float4 *)p;
+    const float4 v = p4[lane];
+    red[lg * lanes + lane] = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) {
+        float sum = 0.0f;
+        for (int c = 0; c < lanes; ++c) sum += red[lg * lanes + c];
+        red[lg * lanes] = rsqrt(sum / (float)D + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv = red[lg * lanes];
+    const __global float4 *w4 = (const __global float4 *)w;
+    const float4 wv = w4[lane];
+    p4[lane] = (float4)(v.x * inv * wv.x, v.y * inv * wv.y,
+                        v.z * inv * wv.z, v.w * inv * wv.w);
     barrier(CLK_LOCAL_MEM_FENCE);
     const int hstep = D / 2;
-    if (lid < hstep) {
-        const float freq = pow(theta, -2.0f * (float)lid / (float)D);
-        const float a = (float)pos * freq;
-        const float cs = cos(a), sn = sin(a);
-        const float x0 = p[lid], x1 = p[lid + hstep];
-        p[lid] = x0 * cs - x1 * sn;
-        p[lid + hstep] = x0 * sn + x1 * cs;
+    for (int r = 0; r < 2; ++r) {
+        const int c = lane + r * lanes;
+        if (c < hstep) {
+            const float freq = pow(theta, -2.0f * (float)c / (float)D);
+            const float a = (float)pos * freq;
+            const float cs = cos(a), sn = sin(a);
+            const float x0 = p[c], x1 = p[c + hstep];
+            p[c] = x0 * cs - x1 * sn;
+            p[c + hstep] = x0 * sn + x1 * cs;
+        }
     }
 }
 
-// Causal attention for one (token, head). Local size is D/4: each lane owns a
-// float4 of the head dimension, QK dot products reduce across the lanes, and
-// the value accumulation is also float4 per lane. All Q/K/V and output slices
-// are 16-byte aligned for the model's D=128.
+// Causal attention for a packed group of heads of one token. Each warp
+// (32 lanes) owns one head: each lane holds a float4 of the head dimension,
+// QK dots reduce across the lanes, and the value accumulation is float4 per
+// lane. All warps in a workgroup share the same token so all hit the same
+// barrier sequence.
 __kernel void attention(__global const float *qkv,
                         __global float *out,
                         int n,
@@ -533,43 +551,58 @@ __kernel void attention(__global const float *qkv,
                         __local float *scores,
                         __local float *red) {
     const int g = (int)get_group_id(0);
-    const int i = g / H;
-    const int hh = g - i * H;
-    const int kvh = hh / (H / HK);
     const int lid = (int)get_local_id(0);
     const int ls = (int)get_local_size(0);
+    const int per_grp = ls >> 5;
+    const int lg = lid >> 5;
+    const int lane = lid & 31;
+    const int lanes = ls / per_grp;
+    const int groups_per_tok = H / per_grp;
+    const int i = g / groups_per_tok;
+    const int hh = (g - i * groups_per_tok) * per_grp + lg;
+    const int kvh = hh / (H / HK);
+    const float scale = rsqrt((float)D);
+    __local float *sw = scores + lg * n;
+    __local float *rw = red + lg * lanes * 17;
     __global const float4 *q4 =
         (const __global float4 *)(qkv + (size_t)i * token_stride + (size_t)hh * D);
-    const float4 q = q4[lid];
-    const float scale = rsqrt((float)D);
+    const float4 q = q4[lane];
 
-    for (int j = 0; j <= i; ++j) {
-        __global const float *kj = qkv + k_off + (size_t)j * token_stride
-                                + (size_t)kvh * D;
-        const __global float4 *k4 = (const __global float4 *)kj;
-        const float4 kv = k4[lid];
-        float s = q.x * kv.x + q.y * kv.y + q.z * kv.z + q.w * kv.w;
-        red[lid] = s;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (int off = ls >> 1; off > 0; off >>= 1) {
-            if (lid < off) red[lid] += red[lid + off];
-            barrier(CLK_LOCAL_MEM_FENCE);
+    // Compute QK partial dots for up to 16 keys, then reduce all keys in
+    // parallel (one lane per key). This replaces five barrier rounds per key
+    // with two barriers per 16-key chunk.
+    for (int jb = 0; jb <= i; jb += 16) {
+        const int jend = (jb + 16 <= i + 1) ? jb + 16 : i + 1;
+        const int nk = jend - jb;
+        for (int jj = 0; jj < nk; ++jj) {
+            const int j = jb + jj;
+            __global const float *kj = qkv + k_off + (size_t)j * token_stride
+                                    + (size_t)kvh * D;
+            const __global float4 *k4 = (const __global float4 *)kj;
+            const float4 kv = k4[lane];
+            rw[lane * 17 + jj] = q.x * kv.x + q.y * kv.y
+                               + q.z * kv.z + q.w * kv.w;
         }
-        if (lid == 0) scores[j] = red[0] * scale;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane < nk) {
+            float sum = 0.0f;
+            for (int l = 0; l < lanes; ++l) sum += rw[l * 17 + lane];
+            sw[jb + lane] = sum * scale;
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (lid == 0) {
+    if (lane == 0) {
         float mx = -1e30f;
-        for (int j = 0; j <= i; ++j) mx = fmax(mx, scores[j]);
+        for (int j = 0; j <= i; ++j) mx = fmax(mx, sw[j]);
         float sum = 0.0f;
         for (int j = 0; j <= i; ++j) {
-            const float e = exp(scores[j] - mx);
-            scores[j] = e;
+            const float e = exp(sw[j] - mx);
+            sw[j] = e;
             sum += e;
         }
         const float inv = 1.0f / sum;
-        for (int j = 0; j <= i; ++j) scores[j] *= inv;
+        for (int j = 0; j <= i; ++j) sw[j] *= inv;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -578,8 +611,8 @@ __kernel void attention(__global const float *qkv,
         __global const float *vj = qkv + v_off + (size_t)j * token_stride
                                 + (size_t)kvh * D;
         const __global float4 *v4 = (const __global float4 *)vj;
-        const float4 vv = v4[lid];
-        const float w = scores[j];
+        const float4 vv = v4[lane];
+        const float w = sw[j];
         acc.x = fma(vv.x, w, acc.x);
         acc.y = fma(vv.y, w, acc.y);
         acc.z = fma(vv.z, w, acc.z);
@@ -587,7 +620,7 @@ __kernel void attention(__global const float *qkv,
     }
     __global float4 *o4 =
         (__global float4 *)(out + ((size_t)i * H + hh) * D);
-    o4[lid] = acc;
+    o4[lane] = acc;
 }
 
 // gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.
