@@ -644,6 +644,163 @@ __kernel void attention(__global const float *qkv,
     o4[lane] = acc;
 }
 
+// Tiled causal attention for long sequences. One workgroup has 16 warps
+// (512 threads): warp w owns query token tile*16+w, and each warp handles both
+// query heads of one GQA pair so the shared 8-key K/V tile serves 32
+// query-heads. Online softmax keeps two float4 output accumulators per lane.
+__kernel void attention_tiled(__global const float *qkv,
+                                  __global float *out,
+                                  int n, int H, int HK, int D,
+                                  int token_stride, int k_off, int v_off) {
+    const int BK = 8;
+    const int BQ = 16;
+    const int g = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int warp = lid >> 5;
+    const int lane = lid & 31;
+    const int tile = g / HK;
+    const int kvh = g - tile * HK;
+    const int i = tile * BQ + warp;
+    const int hhA = kvh * (H / HK);
+    const int hhB = hhA + 1;
+    const float scale = rsqrt((float)D);
+    __local float4 Kt[BK * 32];
+    __local float4 Vt[BK * 32];
+    __local float red[BQ * 2 * 32 * 9];
+    __local float sw[BQ * 2 * 9];
+    __local float part[BQ * 32];
+    __local float *rwA = red + (warp * 2) * 32 * 9;
+    __local float *rwB = red + (warp * 2 + 1) * 32 * 9;
+    __local float *swA = sw + (warp * 2) * 9;
+    __local float *swB = sw + (warp * 2 + 1) * 9;
+    __local float *pw = part + warp * 32;
+    float4 qA = (float4)0, qB = (float4)0;
+    if (i < n) {
+        const __global float4 *qa4 =
+            (const __global float4 *)(qkv + (size_t)i * token_stride + (size_t)hhA * D);
+        const __global float4 *qb4 =
+            (const __global float4 *)(qkv + (size_t)i * token_stride + (size_t)hhB * D);
+        qA = qa4[lane];
+        qB = qb4[lane];
+    }
+    float4 accA = (float4)0, accB = (float4)0;
+    float mA = -1e30f, sA = 0.0f, mB = -1e30f, sB = 0.0f;
+    const int max_i = (tile * BQ + BQ - 1 < n) ? tile * BQ + BQ - 1 : n - 1;
+    for (int jb = 0; jb <= max_i; jb += BK) {
+        if (lid < 256) {
+            const int jj = lid >> 5;
+            const int l = lid & 31;
+            const int j = jb + jj;
+            float4 kv = (float4)0;
+            if (j < n) {
+                const __global float4 *k4 = (const __global float4 *)
+                    (qkv + k_off + (size_t)j * token_stride + (size_t)kvh * D);
+                kv = k4[l];
+            }
+            Kt[jj * 32 + l] = kv;
+        } else {
+            const int t = lid - 256;
+            const int jj = t >> 5;
+            const int l = t & 31;
+            const int j = jb + jj;
+            float4 vv = (float4)0;
+            if (j < n) {
+                const __global float4 *v4 = (const __global float4 *)
+                    (qkv + v_off + (size_t)j * token_stride + (size_t)kvh * D);
+                vv = v4[l];
+            }
+            Vt[jj * 32 + l] = vv;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n) {
+            for (int jj = 0; jj < BK; ++jj) {
+                const float4 kv = Kt[jj * 32 + lane];
+                rwA[lane * 9 + jj] = qA.x * kv.x + qA.y * kv.y + qA.z * kv.z + qA.w * kv.w;
+                rwB[lane * 9 + jj] = qB.x * kv.x + qB.y * kv.y + qB.z * kv.z + qB.w * kv.w;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n) {
+            const int head = lane >> 4;
+            const int key = (lane >> 1) & 7;
+            const int grp = lane & 1;
+            __local float *rw = head ? rwB : rwA;
+            float sum = 0.0f;
+            for (int l = 0; l < 16; ++l) sum += rw[(grp * 16 + l) * 9 + key];
+            pw[lane] = sum;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n && lane < 16) {
+            const int head = lane >> 3;
+            const int key = lane & 7;
+            const int j = jb + key;
+            float sum = pw[head * 16 + key * 2] + pw[head * 16 + key * 2 + 1];
+            const float sc = (j <= i) ? sum * scale : -1e30f;
+            if (head == 0) swA[key] = sc;
+            else swB[key] = sc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n && lane == 0) {
+            float mxA = mA;
+            for (int jj = 0; jj < BK; ++jj) mxA = fmax(mxA, swA[jj]);
+            float mxB = mB;
+            for (int jj = 0; jj < BK; ++jj) mxB = fmax(mxB, swB[jj]);
+            rwA[0] = mxA; rwA[1] = mA;
+            rwB[0] = mxB; rwB[1] = mB;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n && (lane <= 8 || (lane >= 16 && lane <= 24))) {
+            const int isB = lane >= 16;
+            const int idx = isB ? lane - 16 : lane;
+            const float mx = isB ? rwB[0] : rwA[0];
+            const float oldm = isB ? rwB[1] : rwA[1];
+            const float x = (idx < BK) ? ((isB ? swB[idx] : swA[idx]) - mx) : (oldm - mx);
+            const float e = exp(x);
+            if (idx < BK) {
+                if (isB) swB[idx] = e; else swA[idx] = e;
+            } else {
+                if (isB) swB[BK] = e; else swA[BK] = e;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (i < n && lane == 0) {
+            const float alphaA = swA[BK];
+            float sumA = 0.0f;
+            for (int jj = 0; jj < BK; ++jj) sumA += swA[jj];
+            sA = sA * alphaA + sumA;
+            mA = rwA[0];
+            const float alphaB = swB[BK];
+            float sumB = 0.0f;
+            for (int jj = 0; jj < BK; ++jj) sumB += swB[jj];
+            sB = sB * alphaB + sumB;
+            mB = rwB[0];
+        }
+        if (i < n) {
+            const float alphaA = swA[BK], alphaB = swB[BK];
+            accA.x *= alphaA; accA.y *= alphaA; accA.z *= alphaA; accA.w *= alphaA;
+            accB.x *= alphaB; accB.y *= alphaB; accB.z *= alphaB; accB.w *= alphaB;
+            for (int jj = 0; jj < BK; ++jj) {
+                const float wA = swA[jj], wB = swB[jj];
+                const float4 vv = Vt[jj * 32 + lane];
+                accA.x = fma(vv.x, wA, accA.x); accA.y = fma(vv.y, wA, accA.y);
+                accA.z = fma(vv.z, wA, accA.z); accA.w = fma(vv.w, wA, accA.w);
+                accB.x = fma(vv.x, wB, accB.x); accB.y = fma(vv.y, wB, accB.y);
+                accB.z = fma(vv.z, wB, accB.z); accB.w = fma(vv.w, wB, accB.w);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (i < n && lane == 0) { swA[BK] = 1.0f / sA; swB[BK] = 1.0f / sB; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (i < n) {
+        const float invA = swA[BK], invB = swB[BK];
+        __global float4 *oA = (__global float4 *)(out + ((size_t)i * H + hhA) * D);
+        __global float4 *oB = (__global float4 *)(out + ((size_t)i * H + hhB) * D);
+        oA[lane] = (float4)(accA.x * invA, accA.y * invA, accA.z * invA, accA.w * invA);
+        oB[lane] = (float4)(accB.x * invB, accB.y * invB, accB.z * invB, accB.w * invB);
+    }
+}
+
 // gate = silu(gate) * up, in place on the combined [gate | up] per-token slice.
 __kernel void swiglu(__global float *gu, int n, int ff) {
     const int ff4 = ff >> 2;

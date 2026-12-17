@@ -154,6 +154,7 @@ struct Engine {
     cl_kernel k_t16 = nullptr;
     cl_kernel k_hnr = nullptr;
     cl_kernel k_attn = nullptr;
+    cl_kernel k_attn_tiled = nullptr;
     cl_kernel k_swiglu = nullptr;
     cl_kernel k_l2 = nullptr;
 
@@ -170,7 +171,7 @@ struct Engine {
 
     ~Engine() {
         cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4, k_t8, k_t16,
-                          k_hnr, k_attn, k_swiglu, k_l2};
+                          k_hnr, k_attn, k_attn_tiled, k_swiglu, k_l2};
         for (cl_kernel k : ks) {
             if (k) clReleaseKernel(k);
         }
@@ -226,6 +227,7 @@ struct Engine {
         k_t16 = make_kernel("matmul_q8_t16");
         k_hnr = make_kernel("qk_norm_rope");
         k_attn = make_kernel("attention");
+        k_attn_tiled = make_kernel("attention_tiled");
         k_swiglu = make_kernel("swiglu");
         k_l2 = make_kernel("l2norm");
         if (verbose()) std::fprintf(stderr, "ocl: program build %.0f ms\n", now_ms() - t0);
@@ -667,28 +669,42 @@ struct Engine {
 
             // Attention over the combined qkv slices.
             const int v_off = QD + KD;
-            const size_t scores_mem =
-                static_cast<size_t>(kAttnHeads) * static_cast<size_t>(n) * sizeof(float);
-            check(clSetKernelArg(k_attn, 0, sizeof(cl_mem), &qkv), "arg attn qkv");
-            check(clSetKernelArg(k_attn, 1, sizeof(cl_mem), &attn), "arg attn out");
-            check(clSetKernelArg(k_attn, 2, sizeof(int), &n), "arg attn n");
-            check(clSetKernelArg(k_attn, 3, sizeof(int), &H), "arg attn H");
-            check(clSetKernelArg(k_attn, 4, sizeof(int), &HK), "arg attn HK");
-            check(clSetKernelArg(k_attn, 5, sizeof(int), &D), "arg attn D");
-            check(clSetKernelArg(k_attn, 6, sizeof(int), &token_stride), "arg attn stride");
-            check(clSetKernelArg(k_attn, 7, sizeof(int), &k_off), "arg attn k_off");
-            check(clSetKernelArg(k_attn, 8, sizeof(int), &v_off), "arg attn v_off");
-            check(clSetKernelArg(k_attn, 9, scores_mem, nullptr), "arg attn scores");
-            check(clSetKernelArg(k_attn, 10,
-                                 static_cast<size_t>(kAttnHeads) *
-                                     static_cast<size_t>(D / 4) * 17 * sizeof(float),
-                                 nullptr),
-                  "arg attn red");
-            const size_t attn_lanes = static_cast<size_t>(D / 4);
-            const size_t attn_local = attn_lanes * kAttnHeads;
-            const size_t attn_groups =
-                static_cast<size_t>(n) * static_cast<size_t>(H / kAttnHeads);
-            run(k_attn, attn_groups * attn_local, attn_local, "attention");
+            if (n >= 32 && H == 2 * HK) {
+                check(clSetKernelArg(k_attn_tiled, 0, sizeof(cl_mem), &qkv), "arg attn qkv");
+                check(clSetKernelArg(k_attn_tiled, 1, sizeof(cl_mem), &attn), "arg attn out");
+                check(clSetKernelArg(k_attn_tiled, 2, sizeof(int), &n), "arg attn n");
+                check(clSetKernelArg(k_attn_tiled, 3, sizeof(int), &H), "arg attn H");
+                check(clSetKernelArg(k_attn_tiled, 4, sizeof(int), &HK), "arg attn HK");
+                check(clSetKernelArg(k_attn_tiled, 5, sizeof(int), &D), "arg attn D");
+                check(clSetKernelArg(k_attn_tiled, 6, sizeof(int), &token_stride), "arg attn stride");
+                check(clSetKernelArg(k_attn_tiled, 7, sizeof(int), &k_off), "arg attn k_off");
+                check(clSetKernelArg(k_attn_tiled, 8, sizeof(int), &v_off), "arg attn v_off");
+                const size_t tiles = (static_cast<size_t>(n) + 15) / 16;
+                run(k_attn_tiled, tiles * static_cast<size_t>(HK) * 512, 512, "attention");
+            } else {
+                const size_t scores_mem =
+                    static_cast<size_t>(kAttnHeads) * static_cast<size_t>(n) * sizeof(float);
+                check(clSetKernelArg(k_attn, 0, sizeof(cl_mem), &qkv), "arg attn qkv");
+                check(clSetKernelArg(k_attn, 1, sizeof(cl_mem), &attn), "arg attn out");
+                check(clSetKernelArg(k_attn, 2, sizeof(int), &n), "arg attn n");
+                check(clSetKernelArg(k_attn, 3, sizeof(int), &H), "arg attn H");
+                check(clSetKernelArg(k_attn, 4, sizeof(int), &HK), "arg attn HK");
+                check(clSetKernelArg(k_attn, 5, sizeof(int), &D), "arg attn D");
+                check(clSetKernelArg(k_attn, 6, sizeof(int), &token_stride), "arg attn stride");
+                check(clSetKernelArg(k_attn, 7, sizeof(int), &k_off), "arg attn k_off");
+                check(clSetKernelArg(k_attn, 8, sizeof(int), &v_off), "arg attn v_off");
+                check(clSetKernelArg(k_attn, 9, scores_mem, nullptr), "arg attn scores");
+                check(clSetKernelArg(k_attn, 10,
+                                     static_cast<size_t>(kAttnHeads) *
+                                         static_cast<size_t>(D / 4) * 17 * sizeof(float),
+                                     nullptr),
+                      "arg attn red");
+                const size_t attn_lanes = static_cast<size_t>(D / 4);
+                const size_t attn_local = attn_lanes * kAttnHeads;
+                const size_t attn_groups =
+                    static_cast<size_t>(n) * static_cast<size_t>(H / kAttnHeads);
+                run(k_attn, attn_groups * attn_local, attn_local, "attention");
+            }
 
             // Output projection with the residual add in its epilogue.
             matmul_tokens(L.o, attn, x, QD, 1);

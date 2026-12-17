@@ -12,28 +12,35 @@ on the Fermi card, with no CPU compute engine.
   t4) are covered.
 - Best warm timings (non-verbose, split LO/HI scopes + T4 four-block staging
   + T8/T16 local256 + packed-head attention/QK-norm with shared RoPE table
-  + float4 RMSNorm/SwiGLU):
+  + float4 RMSNorm/SwiGLU + GQA tiled attention for n>=32):
   1 token 140.3 ms; 3 tokens 198.6 ms; 5 tokens 318.9 ms; 13 tokens 579.9 ms;
-  16 tokens 587.0 ms; 17 tokens 717.7 ms. CPU: 1.30 s (3 tokens), 6.84 s
-  (16 tokens). Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens
-  3337 ms (now 4.1x faster at 3 tokens, 5.7x at 16 tokens).
+  16 tokens 587.0 ms; 17 tokens 717.7 ms; 32 tokens 1161.4 ms; 1024 tokens
+  54.73 s (18.7 tok/s). CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline
+  before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 4.1x
+  faster at 3 tokens, 5.7x at 16 tokens). 1024-token baseline before tiled
+  attention was 269.4 s; now 4.9x faster.
 - Correctness: matches CPU within 2e-6 across tested token counts (1, 2, 3, 5,
-  7, 9, 12, 13, 16, 17). Current fingerprints: 1 -0.117136, 3 0.045633,
+  7, 9, 12, 13, 16, 17, 32). Current fingerprints: 1 -0.117136, 3 0.045633,
   5 -0.077821 (CPU -0.077822, 1e-6), 12 0.057992 (CPU 0.057993, 1e-6),
-  16 0.041175 (CPU 0.041173, 2e-6), 17 0.066217 (CPU 0.066216, 1e-6).
+  16 0.041175 (CPU 0.041173, 2e-6), 17 0.066217 (CPU 0.066216, 1e-6),
+  32 0.149735 (CPU 0.149734, 1e-6), 1024 0.165392 (old tiled 0.165390).
   All matmul paths t1/t2/t4/t8/t16 are covered.
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
-  user. Main wall: matmul is still ~179 ms of the ~199 ms 3-token call and
-  ~538 ms of the 587 ms 16-token call; shared activation reads and
-  register-limited occupancy remain the largest part. Weight stream itself is
-  near bandwidth floor (~55 ms per sweep).
+  user. Main wall at 1024 tokens: matmul 34.43 s (63% of verbose 64.1 s;
+  non-verbose total 54.7 s), attention 17.66 s (32%), qk_norm_rope 0.66 s,
+  swiglu 0.17 s, rmsnorm 0.07 s. Matmul shared activation reads and
+  register-limited occupancy remain the largest part; attention shared K/V
+  loads, barriers and reduction/softmax loops remain.
 - Rejected: 2-way split-K; T16 multi-block staging (2/4 blocks per barrier);
   T4 local256; T8 four-block staging; T16 local512; QK-norm at local32 alone
   (28.7 ms); 8-head attention/QK packing; two-row-per-lane T8 (wg 512,
-  no speedup per sweep, slower than T16 for 16 tokens).
+  no speedup per sweep, slower than T16 for 16 tokens); GQA tiled attention
+  with BK4 (56.0 ms at n=256 vs 42.8 ms with BK8).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) further shared-load/occupancy work; (3) 4-bit weights if bandwidth
-  stays the wall. See Experiment log and bead qsx.
+  (2) matmul T16 multi-block staging at local256 / register cuts for more
+  occupancy; (3) attention remove one softmax barrier via shared m slot,
+  scalar transposed K/V layout, prefetch next K/V tile; (4) 4-bit weights if
+  bandwidth stays the wall. See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -739,6 +746,25 @@ grid n*ff/4). Verified fingerprints: 1 -0.117136, 3 0.045633, 5 -0.077821
 qk_norm_rope 13.3. Warm timings: 1 token 140.3 ms; 3 tokens 198.6 ms;
 5 tokens 318.9 ms; 13 tokens 579.9 ms; 16 tokens 587.0 ms; 17 tokens
 717.7 ms.
+
+1024-token work: baseline before tiled attention was 269.4 s total (attention
+222.5 s, matmul 34.4 s, qk 0.66 s, rmsnorm 0.074 s, swiglu 0.166 s;
+fingerprint 0.165391). Added `attention_tiled` for n>=32: local size 512
+(16 warps), each warp owns one query token in a 16-token tile, BK8 keys per
+iteration, online softmax, float4 output accumulators, parallel QK reduction
+and parallel exp. First version (one head per warp, grid tiles*H) gave 1024
+verbose total 80.27 s, attention 33.78 s, matmul 34.43 s, fingerprint
+0.165390. Then GQA2 sharing: each warp handles both query heads of one KV
+head, grid tiles*HK, BK8, local memory 48.25 KB (fits 48 KB limit), wg=544.
+At n=256 one-layer attnbench: 80.9 ms base -> 58.25 ms opt1 (parallel
+reduction/exp, had stale-m bug) -> 56.01 ms GQA BK4 -> 42.80 ms GQA BK8.
+GQA8 ablations at n=256: noexp 40.52, nokvload 37.79, nokvshared 30.45,
+nobar 37.31 ms. Integrated GQA8 as `attention_tiled` with host condition
+n>=32 && H==2*HK and grid tiles*HK*512. Verified n=32 GPU 0.149735 vs CPU
+0.149734; n=1024 fingerprint 0.165392; n=1024 verbose total 64.06 s
+(attention 17.66 s, matmul 34.43 s, qk 0.663 s, rmsnorm 0.074 s, swiglu
+0.166 s); non-verbose 1024 total 54.73 s (18.7 tok/s). Warm 32 tokens
+1161.4 ms. 16-token fingerprint unchanged 0.041175.
 
 ## Sources
 
