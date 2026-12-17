@@ -10,23 +10,24 @@ on the Fermi card, with no CPU compute engine.
 - GPU verified: yes. The fused build on the card (NVC1) matches the CPU path at
   2, 3, 5, 7, 9, 10, 16 and 17 tokens within 2e-6; all matmul paths (t1, t2,
   t4) are covered.
-- Best warm timings (non-verbose, split LO/HI scopes + fast attention):
-  1 token 140.5 ms; 3 tokens 208.4-209.2 ms; 16 tokens 836.4 ms; 17 tokens
-  969.6 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens). Baseline before
-  vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now 3.9x faster at
-  3 tokens, 4.0x at 16 tokens).
+- Best warm timings (non-verbose, split LO/HI scopes + fast attention + T8):
+  1 token 140.5 ms; 3 tokens 208.4-209.4 ms; 5 tokens 335.5 ms; 16 tokens
+  699.0 ms; 17 tokens 834.7 ms. CPU: 1.30 s (3 tokens), 6.84 s (16 tokens).
+  Baseline before vector/chunk work: 3 tokens 821 ms, 16 tokens 3337 ms (now
+  3.9x faster at 3 tokens, 4.8x at 16 tokens).
 - Correctness: matches CPU at 1, 2, 3, 16 and 17 tokens within 1e-6
   (fingerprints: -0.117136, 0.419834, 0.045633, 0.041174, 0.066217; last-digit
-  changes from the faster attention reduction are 1e-6).
+  changes are 1e-6 or less; 5-token GPU -0.077820 vs CPU -0.077822, a 2e-6
+  difference from T8 weight-scale accumulation order).
 - Blocker: `/sys/kernel/debug/dri` is root-only, so the clock state needs the
   user. Main wall: matmul is still ~199 ms of the 237 ms 3-token call; shared
   activation reads and register-limited occupancy remain the largest part.
   Weight stream itself is near bandwidth floor (~55 ms per sweep).
 - Next experiments: (1) pstate/clock check with user help (bead 8eg);
-  (2) integrate the 8-token chunk kernel for inputs >4 tokens (cuts weight
-  sweeps for 5-8 and 16 tokens; qbench measured ~16-33% faster per token on
-  model shapes); (3) 4-bit weights if bandwidth stays the wall; (4) further
-  matmul shared-load/occupancy work. See Experiment log and bead qsx.
+  (2) split-K for the 1024-row output and down matrices (grid-limited to 16
+  warps/SM at local128; splitting K doubles groups/warps); (3) further
+  shared-load/occupancy work; (4) 4-bit weights if bandwidth stays the wall.
+  See Experiment log and bead qsx.
 
 ## Experiment log (2026-12-16, ongoing)
 
@@ -576,6 +577,22 @@ qk_norm_rope 21.6/21.7, rmsnorm 4.7, swiglu 6.9, embed_q8 0.3, l2norm 0.1.
 
 Next: integrate T8 into the backend dispatch for token chunks >4, verify
 fingerprints and timings, then continue on matmul shared loads / 4-bit weights.
+
+T8 integrated: added `matmul_q8_t8` (XL[64], two tokens staged per thread,
+weight-scale folding, split LO/HI scopes) and backend dispatch: any remainder
+> 4 tokens uses T8 (5-7 tokens ride it with slack), then 4/3 use T4, 2 uses T2,
+1 uses T1. Activation buffers padded by 4 rows (`ensure_act(n+4)`).
+Verified GPU vs CPU: 1 -0.117136, 2 0.419834, 3 0.045633, 4 -0.008407,
+5 -0.077820 (CPU -0.077822, 2e-6), 7 0.027350 (CPU 0.027350), 9 0.059336,
+16 0.041174 (CPU 0.041173), 17 0.066217 (CPU 0.066216). Warm timings:
+3 tokens 209.4 ms; 5 tokens 335.5 ms; 16 tokens 836.4 -> 699.0 ms;
+17 tokens 969.6 -> 834.7 ms. Verbose profile at 16 tokens: matmul
+614.5/615.5 ms, attention 39.7, qk_norm_rope 21.1/21.3, rmsnorm 4.6/4.7,
+swiglu 6.6, embed_q8 0.2/0.3, l2norm 0.1.
+
+Next: test 2-way split-K for rows=1024 matrices (o and down), which currently
+have only 32 warps total (16/SM) while the kernel allows ~28/SM. Also consider
+a T8 split-K version later if T4 split-K pays.
 
 ## Sources
 

@@ -42,14 +42,15 @@ targets that, so this repo implements the model directly.
    `uint4` pair (`as_char16`), accumulates its own row in registers, and the
    result is final: there is no partial-sum buffer and no second reduction pass.
    Token batches keep one scalar accumulator per token, so one sweep of the
-   weights serves up to four tokens (`matmul_q8_t1/t2/t4`; a 3-token tail rides
-   the four-slot kernel with a slack token, because this driver's shader
-   translator rejects the three-accumulator shape outright). The t2/t4
-   kernels walk one 4-weight chunk at a time and stage each 32-value activation
-   block in a fixed local buffer with two barriers per block. All four warps
-   stage the block (one token per warp) in parallel. Alternating two local slots
-   with a runtime offset measured 2x slower on the card, so it was reverted.
-   Prefetching the next weight block also measured 2x slower and is not used.
+   weights serves up to eight tokens (`matmul_q8_t1/t2/t4/t8`; 3 tokens ride
+   the four-slot kernel with a slack token, and 5-7 tokens ride the eight-slot
+   kernel with slack tokens, because this driver's shader translator rejects
+   three-accumulator shapes). The multi-token kernels walk one 4-weight chunk
+   at a time and stage each 32-value activation block in a fixed local buffer
+   with two barriers per block. All four warps stage the block in parallel.
+   Low and high weight halves are loaded in separate scopes to keep register
+   pressure low. Attention uses one 32-lane warp per (token, head), with each
+   lane handling a float4 of the 128-element head dimension.
 
    Q, K and V weights are packed into one 4096-row matrix and run as one
    matmul; gate and up are packed into one 6144-row matrix and SwiGLU writes
@@ -70,10 +71,10 @@ targets that, so this repo implements the model directly.
    | input | GPU forward (warm) | CPU reference |
    |---|---|---|
    | "hello world" (3 tokens) | 0.21 s | 1.30 s |
-   | 16-token input | 0.84 s | 6.84 s |
+   | 16-token input | 0.70 s | 6.84 s |
 
-   Warm timings: 3 tokens 208.4-209.2 ms; 16 tokens 836.4 ms; 17 tokens
-   969.6 ms; 1 token 140.5 ms. The first call
+   Warm timings: 3 tokens 208.4-209.4 ms; 16 tokens 699.0 ms; 17 tokens
+   834.7 ms; 1 token 140.5 ms; 5 tokens 335.5 ms. The first call
    in a process also pays the one-time load: program build ~30 ms plus weight
    repack/upload ~1.0 s. Two repeated runs differ by under 0.5%.
 

@@ -238,10 +238,86 @@ __kernel void matmul_q8_t4(__global const uint4 *LO,
     }
 }
 
+// Eight tokens per weight sweep for batches larger than four. Weight scale
+// folding keeps the eight accumulators as the only long-lived per-token state.
+#define CHUNK8(QA, QB, QC, QD, C) do { \
+    const float4 w = (float4)((float)(QA), (float)(QB), (float)(QC), (float)(QD)) * sc; \
+    float4 p; \
+    p = XL[(C)];      FMA4T(acc0, w, p); \
+    p = XL[8 + (C)];  FMA4T(acc1, w, p); \
+    p = XL[16 + (C)]; FMA4T(acc2, w, p); \
+    p = XL[24 + (C)]; FMA4T(acc3, w, p); \
+    p = XL[32 + (C)]; FMA4T(acc4, w, p); \
+    p = XL[40 + (C)]; FMA4T(acc5, w, p); \
+    p = XL[48 + (C)]; FMA4T(acc6, w, p); \
+    p = XL[56 + (C)]; FMA4T(acc7, w, p); \
+} while (0)
+
+__kernel void matmul_q8_t8(__global const uint4 *LO,
+                           __global const uint4 *HI,
+                           __global const float *ST,
+                           __global const float *x,
+                           __global float *y,
+                           int rows,
+                           int nblk,
+                           int tok_off,
+                           int x_stride,
+                           int add_res) {
+    const int lid = (int)get_local_id(0);
+    const int gid = (int)get_global_id(0);
+    const int row = gid < rows ? gid : rows - 1;
+    const int lane = row & 31;
+    __local float4 XL[64];
+    __local float *XLS = (__local float *)XL;
+    const int wb = (row >> 5) * nblk * 32 + lane;
+    const int so = wb;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    const int tok0 = lid >> 5;
+    const int jj = lid & 31;
+    for (int cb = 0; cb < nblk; ++cb) {
+        const size_t xb = (size_t)(tok_off + tok0) * x_stride
+                        + (size_t)(cb << 5) + jj;
+        XLS[tok0 * 32 + jj] = x[xb];
+        XLS[(tok0 + 4) * 32 + jj] = x[xb + 4 * (size_t)x_stride];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int o = wb + cb * 32;
+        const float sc = ST[so + cb * 32];
+        {
+            const char16 q0 = as_char16(LO[o]);
+            CHUNK8(q0.s0, q0.s1, q0.s2, q0.s3, 0);
+            CHUNK8(q0.s4, q0.s5, q0.s6, q0.s7, 1);
+            CHUNK8(q0.s8, q0.s9, q0.sa, q0.sb, 2);
+            CHUNK8(q0.sc, q0.sd, q0.se, q0.sf, 3);
+        }
+        {
+            const char16 q1 = as_char16(HI[o]);
+            CHUNK8(q1.s0, q1.s1, q1.s2, q1.s3, 4);
+            CHUNK8(q1.s4, q1.s5, q1.s6, q1.s7, 5);
+            CHUNK8(q1.s8, q1.s9, q1.sa, q1.sb, 6);
+            CHUNK8(q1.sc, q1.sd, q1.se, q1.sf, 7);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (gid < rows) {
+        const size_t y0 = (size_t)tok_off * rows + gid;
+        const size_t y1 = y0 + rows, y2 = y1 + rows, y3 = y2 + rows;
+        const size_t y4 = y3 + rows, y5 = y4 + rows, y6 = y5 + rows, y7 = y6 + rows;
+        y[y0] = add_res ? y[y0] + acc0 : acc0;
+        y[y1] = add_res ? y[y1] + acc1 : acc1;
+        y[y2] = add_res ? y[y2] + acc2 : acc2;
+        y[y3] = add_res ? y[y3] + acc3 : acc3;
+        y[y4] = add_res ? y[y4] + acc4 : acc4;
+        y[y5] = add_res ? y[y5] + acc5 : acc5;
+        y[y6] = add_res ? y[y6] + acc6 : acc6;
+        y[y7] = add_res ? y[y7] + acc7 : acc7;
+    }
+}
+
 // There is no three-token kernel: this driver's shader translator rejects that
 // shape outright, whatever it contains. A three-token remainder runs on the
-// four-slot kernel with one slack token, which costs a few per cent of ALU and
-// no extra memory traffic.
+// four-slot kernel with one slack token, and 5-7 tokens run on the eight-slot
+// kernel, which costs a few per cent of ALU and no extra memory traffic.
 
 // x[t] = dequant(token_embd[tokens[t]]), one work-group per token.
 __kernel void embed_q8(__global const uchar *LO,

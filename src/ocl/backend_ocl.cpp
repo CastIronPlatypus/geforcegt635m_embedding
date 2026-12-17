@@ -41,9 +41,6 @@ namespace {
 // only sets scheduling granularity; 128 measured fastest on this device.
 constexpr int kMmLocal = 128;
 constexpr int kEmbedLocal = 128;
-// Tokens accumulated per sweep of the weights. The kernels are specialised for
-// 1..4 tokens; a wider batch runs several sweeps.
-constexpr int kTokChunk = 4;
 
 void check(cl_int e, const char *what) {
     if (e != CL_SUCCESS) {
@@ -150,6 +147,7 @@ struct Engine {
     cl_kernel k_t1 = nullptr;
     cl_kernel k_t2 = nullptr;
     cl_kernel k_t4 = nullptr;
+    cl_kernel k_t8 = nullptr;
     cl_kernel k_hnr = nullptr;
     cl_kernel k_attn = nullptr;
     cl_kernel k_swiglu = nullptr;
@@ -167,7 +165,7 @@ struct Engine {
     std::map<std::string, double> prof;  // per-kernel device ms, verbose only
 
     ~Engine() {
-        cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4,
+        cl_kernel ks[] = {k_embed, k_rms, k_t1, k_t2, k_t4, k_t8,
                           k_hnr, k_attn, k_swiglu, k_l2};
         for (cl_kernel k : ks) {
             if (k) clReleaseKernel(k);
@@ -220,6 +218,7 @@ struct Engine {
         k_t1 = make_kernel("matmul_q8_t1");
         k_t2 = make_kernel("matmul_q8_t2");
         k_t4 = make_kernel("matmul_q8_t4");
+        k_t8 = make_kernel("matmul_q8_t8");
         k_hnr = make_kernel("qk_norm_rope");
         k_attn = make_kernel("attention");
         k_swiglu = make_kernel("swiglu");
@@ -553,8 +552,9 @@ struct Engine {
         }
         if (n > c.max_seq) throw std::runtime_error("input exceeds max_seq");
 
-        // One spare row so a 3-token tail can run on the four-slot GEMM.
-        ensure_act(n + 1);
+        // Spare rows so a 3-token tail can run on the four-slot GEMM and a
+        // 5-7 token tail can run on the eight-slot GEMM.
+        ensure_act(n + 4);
 
         if (!tok_ids.m) {
             cl_int err = CL_SUCCESS;
@@ -585,11 +585,25 @@ struct Engine {
         // finished row directly, so there is no partial buffer to reduce.
         // `add_res` folds the residual add into the output write.
         auto matmul_tokens = [&](QMat &w, cl_mem src, cl_mem dst, int x_stride, int add_res) {
-            for (int t0 = 0; t0 < n; t0 += kTokChunk) {
-                const int nt = std::min(kTokChunk, n - t0);
-                // Three tokens ride the four-slot kernel with a slack token;
-                // the activation buffers are allocated with one spare row.
-                cl_kernel k = nt == 1 ? k_t1 : (nt == 2 ? k_t2 : k_t4);
+            for (int t0 = 0; t0 < n; ) {
+                const int rem = n - t0;
+                // 5-8 tokens ride the eight-slot kernel (5-7 with slack);
+                // 3 tokens ride the four-slot kernel with one slack token.
+                cl_kernel k;
+                int nt;
+                if (rem > 4) {
+                    k = k_t8;
+                    nt = 8;
+                } else if (rem == 1) {
+                    k = k_t1;
+                    nt = 1;
+                } else if (rem == 2) {
+                    k = k_t2;
+                    nt = 2;
+                } else {
+                    k = k_t4;
+                    nt = 4;
+                }
                 check(clSetKernelArg(k, 0, sizeof(cl_mem), &w.lo), "arg mm LO");
                 check(clSetKernelArg(k, 1, sizeof(cl_mem), &w.hi), "arg mm HI");
                 check(clSetKernelArg(k, 2, sizeof(cl_mem), &w.st), "arg mm ST");
@@ -601,6 +615,7 @@ struct Engine {
                 check(clSetKernelArg(k, 8, sizeof(int), &x_stride), "arg mm x_stride");
                 check(clSetKernelArg(k, 9, sizeof(int), &add_res), "arg mm add_res");
                 run(k, static_cast<size_t>(w.rows), kMmLocal, "matmul_q8");
+                t0 += nt;
             }
         };
 
